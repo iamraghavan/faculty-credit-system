@@ -119,6 +119,7 @@ describe('health endpoints', () => {
     spy.mockRestore();
     expect(res.status).toBe(503);
     expect(res.body).toEqual({ status: 'unavailable' });
+    expect(res.headers['x-storage-components']).toBe('users');
   });
 
   test('SSRF via /api/health is not possible (it no longer calls any other address)', async () => {

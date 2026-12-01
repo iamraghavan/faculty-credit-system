@@ -18,6 +18,8 @@ Both tables must have a string `_id` partition key. An explicitly configured tab
 
 Check `GET /api/health` after deployment. A 503 means the backend cannot read one of the required tables. Server logs identify the failing alias (`users`, `credits`, `titles`, `sessions`, `policies`, or `notifications`) without revealing the table name in the public response. Inbox API failures return `code: STORAGE_UNAVAILABLE`; the website shows a retry state.
 
+On a 503, the response header `X-Storage-Components` lists only the failing aliases, for example `policies,notifications`. Use those aliases to check the corresponding Vercel variables and AWS permissions. The public JSON body remains `{"status":"unavailable"}`.
+
 ## Push delivery
 
 Set `FIREBASE_SERVICE_ACCOUNT` on the backend (JSON or base64 encoded JSON) and `FRONTEND_URL` to the HTTPS website origin. On the frontend, configure the matching `NEXT_PUBLIC_FIREBASE_*` values and `NEXT_PUBLIC_FIREBASE_VAPID_KEY`, then rebuild. Firebase Web Messaging requires a secure context. The public Firebase web keys are distinct from the private backend service account.
