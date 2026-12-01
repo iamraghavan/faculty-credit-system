@@ -3,6 +3,7 @@
 // They return only a status - never hostnames, IPs, versions or memory.
 const { GetCommand } = require('@aws-sdk/lib-dynamodb');
 const { getDynamoClient } = require('../config/db');
+const { tableName } = require('../config/storageTables');
 
 const READY_TIMEOUT_MS = 2000;
 
@@ -17,16 +18,9 @@ exports.ready = async (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
     const client = getDynamoClient();
-    for (const [alias, TableName] of Object.entries({
-      users: process.env.DYNAMO_DB_USERS,
-      policies: process.env.DYNAMO_DB_POLICIES,
-      notifications: process.env.DYNAMO_DB_NOTIFICATIONS,
-    })) {
-      if (!TableName) {
-        console.error('Readiness check: missing table configuration for', alias);
-        return res.status(503).json({ status: 'unavailable' });
-      }
+    for (const alias of ['users', 'credits', 'titles', 'sessions', 'policies', 'notifications']) {
       try {
+        const TableName = tableName(alias);
         await client.send(new GetCommand({ TableName, Key: { _id: '__health_check__' } }), {
           abortSignal: AbortSignal.timeout(READY_TIMEOUT_MS),
         });

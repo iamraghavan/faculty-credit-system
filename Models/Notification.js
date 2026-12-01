@@ -1,16 +1,7 @@
 const { PutCommand, GetCommand, ScanCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
 const { getDynamoClient } = require('../config/db');
 const { newObjectId } = require('../utils/objectId');
-
-function tableName() {
-  const TABLE = process.env.DYNAMO_DB_NOTIFICATIONS;
-  if (!TABLE) {
-    const error = new Error('DYNAMO_DB_NOTIFICATIONS is not configured');
-    error.name = 'StorageConfigurationError';
-    throw error;
-  }
-  return TABLE;
-}
+const { tableName } = require('../config/storageTables');
 
 module.exports = {
   async create(data) {
@@ -29,11 +20,13 @@ module.exports = {
       createdAt: now,
       updatedAt: now,
     };
-    await getDynamoClient().send(new PutCommand({ TableName: tableName(), Item: item }));
+    await getDynamoClient().send(new PutCommand({ TableName: tableName('notifications'), Item: item }));
     return item;
   },
   async findById(id) {
-    const result = await getDynamoClient().send(new GetCommand({ TableName: tableName(), Key: { _id: id } }));
+    const result = await getDynamoClient().send(
+      new GetCommand({ TableName: tableName('notifications'), Key: { _id: id } }),
+    );
     return result.Item || null;
   },
   async findByUserId(userId, limit = 100) {
@@ -42,7 +35,7 @@ module.exports = {
     do {
       const result = await getDynamoClient().send(
         new ScanCommand({
-          TableName: tableName(),
+          TableName: tableName('notifications'),
           ExclusiveStartKey,
           FilterExpression: 'userId = :userId',
           ExpressionAttributeValues: { ':userId': String(userId) },
@@ -56,7 +49,7 @@ module.exports = {
   async markRead(id, userId) {
     const result = await getDynamoClient().send(
       new UpdateCommand({
-        TableName: tableName(),
+        TableName: tableName('notifications'),
         Key: { _id: id },
         UpdateExpression: 'SET #read = :true, readAt = :now, updatedAt = :now',
         ConditionExpression: 'userId = :userId',

@@ -14,6 +14,7 @@
     "test:db:install": "node scripts/test/install-dynamodb-local.js",
     "db:local": "node scripts/test/db-local.js",
     "db:provision:application": "node scripts/provision-application-tables.js",
+    "db:check": "node scripts/check-storage.js",
     "test:server": "node tests/support/testServer.js",
     "smoke": "node scripts/test/smoke.js",
     "lint": "eslint .",

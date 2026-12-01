@@ -1,16 +1,6 @@
 const { getDynamoClient } = require('../config/db');
+const { tableName } = require('../config/storageTables');
 const { PutCommand, GetCommand, ScanCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
-
-const TABLE = process.env.DYNAMO_DB_POLICIES;
-
-function tableName() {
-  if (!TABLE) {
-    const error = new Error('DYNAMO_DB_POLICIES is not configured');
-    error.status = 503;
-    throw error;
-  }
-  return TABLE;
-}
 
 module.exports = {
   key(policyId, version) {
@@ -20,7 +10,7 @@ module.exports = {
     const record = { ...item, _id: this.key(item.policyId, item.version) };
     await getDynamoClient().send(
       new PutCommand({
-        TableName: tableName(),
+        TableName: tableName('policies'),
         Item: record,
         ConditionExpression: 'attribute_not_exists(#id)',
         ExpressionAttributeNames: { '#id': '_id' },
@@ -30,7 +20,7 @@ module.exports = {
   },
   async findByVersion(policyId, version) {
     const result = await getDynamoClient().send(
-      new GetCommand({ TableName: tableName(), Key: { _id: this.key(policyId, version) } }),
+      new GetCommand({ TableName: tableName('policies'), Key: { _id: this.key(policyId, version) } }),
     );
     return result.Item || null;
   },
@@ -48,7 +38,7 @@ module.exports = {
     do {
       const result = await getDynamoClient().send(
         new ScanCommand({
-          TableName: tableName(),
+          TableName: tableName('policies'),
           ExclusiveStartKey,
           ...(expressions.length
             ? {
@@ -82,7 +72,7 @@ module.exports = {
     });
     const result = await getDynamoClient().send(
       new UpdateCommand({
-        TableName: tableName(),
+        TableName: tableName('policies'),
         Key: { _id: this.key(policyId, version) },
         UpdateExpression: `SET ${sets.join(', ')}`,
         ConditionExpression: '#status = :draft AND #revision = :expected',
@@ -104,7 +94,7 @@ module.exports = {
     });
     const result = await getDynamoClient().send(
       new UpdateCommand({
-        TableName: tableName(),
+        TableName: tableName('policies'),
         Key: { _id: this.key(policyId, version) },
         UpdateExpression: `SET ${sets.join(', ')}`,
         ConditionExpression: '#status = :from',

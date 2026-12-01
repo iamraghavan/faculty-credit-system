@@ -1,5 +1,6 @@
 /** Provision the application settings and notification tables when absent. */
 require('dotenv').config();
+const { tableName } = require('../config/storageTables');
 const {
   DynamoDBClient,
   DescribeTableCommand,
@@ -7,16 +8,18 @@ const {
   waitUntilTableExists,
 } = require('@aws-sdk/client-dynamodb');
 
-const required = ['DYNAMO_DB_POLICIES', 'DYNAMO_DB_NOTIFICATIONS'];
+const required = [
+  ['DYNAMO_DB_POLICIES', 'policies'],
+  ['DYNAMO_DB_NOTIFICATIONS', 'notifications'],
+];
 const apply = process.argv.includes('--apply');
 
 async function run() {
   const region = process.env.AWS_REGION;
   if (!region) throw new Error('AWS_REGION is required');
   const client = new DynamoDBClient({ region });
-  for (const setting of required) {
-    const TableName = process.env[setting];
-    if (!TableName) throw new Error(`${setting} is required`);
+  for (const [setting, alias] of required) {
+    const TableName = tableName(alias);
     try {
       const { Table } = await client.send(new DescribeTableCommand({ TableName }));
       console.log(`${setting}: ${Table.TableStatus}`);
