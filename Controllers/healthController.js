@@ -1,7 +1,7 @@
 // controllers/healthController.js
 // Health checks for uptime monitors (roadmap Q-7, SEC-23/B-30).
 // They return only a status - never hostnames, IPs, versions or memory.
-const { GetCommand } = require('@aws-sdk/lib-dynamodb');
+const { GetCommand, ScanCommand } = require('@aws-sdk/lib-dynamodb');
 const { getDynamoClient } = require('../config/db');
 const { tableName } = require('../config/storageTables');
 
@@ -26,6 +26,11 @@ exports.ready = async (req, res) => {
           await client.send(new GetCommand({ TableName, Key: { _id: '__health_check__' } }), {
             abortSignal: AbortSignal.timeout(READY_TIMEOUT_MS),
           });
+          if (alias === 'policies' || alias === 'notifications') {
+            await client.send(new ScanCommand({ TableName, Limit: 1, Select: 'COUNT' }), {
+              abortSignal: AbortSignal.timeout(READY_TIMEOUT_MS),
+            });
+          }
           return null;
         } catch (error) {
           console.error('Readiness check failed for', alias, error.name || error.message);
