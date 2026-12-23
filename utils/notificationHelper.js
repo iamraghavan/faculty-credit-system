@@ -12,15 +12,7 @@ const { sendWhatsAppMessage } = require('./whatsapp');
 /**
  * Consolidated Helper to send all remark notifications (Email, PDF, Push, WhatsApp)
  */
-async function sendRemarkNotificationHelper({
-  faculty,
-  title,
-  points,
-  academicYear,
-  notes,
-  issuerName,
-  portalUrl
-}) {
+async function sendRemarkNotificationHelper({ faculty, title, points, academicYear, notes, issuerName, portalUrl }) {
   const dateStr = new Date().toLocaleDateString('en-IN', { dateStyle: 'long' });
   const pointsValue = Number(points) || 0;
   const facultyId = faculty._id;
@@ -37,14 +29,14 @@ async function sendRemarkNotificationHelper({
         facultyName: faculty.name,
         facultyId: faculty.facultyID,
         issuerName,
-        date: dateStr
+        date: dateStr,
       });
     } catch (pdfErr) {
       console.error('PDF Generation failed:', pdfErr);
     }
 
     // 2. Read and Render HTML Template
-    const templatePath = path.resolve(process.cwd(), 'email-templates', 'remark-notification.html');
+    const templatePath = path.join(__dirname, '..', 'email-templates', 'remark-notification.html');
     let htmlContent = '';
     try {
       htmlContent = await fs.readFile(templatePath, 'utf8');
@@ -71,13 +63,15 @@ async function sendRemarkNotificationHelper({
         subject: `Startling Alert - Remark Notification: ${title}`,
         text: `Remark Notification: ${title}\nPoints: ${pointsValue}\nPlease check the attached PDF for details.`,
         html: htmlContent,
-        attachments: pdfBuffer ? [
-          {
-            filename: `Remark_Notification_${Date.now()}.pdf`,
-            content: pdfBuffer,
-            contentType: 'application/pdf'
-          }
-        ] : []
+        attachments: pdfBuffer
+          ? [
+              {
+                filename: `Remark_Notification_${Date.now()}.pdf`,
+                content: pdfBuffer,
+                contentType: 'application/pdf',
+              },
+            ]
+          : [],
       });
       console.log('Remark notification email sent to:', faculty.email);
     } catch (emailErr) {
@@ -92,7 +86,7 @@ async function sendRemarkNotificationHelper({
         url: portalUrl || '#',
         icon: '/icons/warning.png',
         type: 'negative_remark',
-        email: false
+        email: false,
       });
     } catch (pushErr) {
       console.error('Push notification failed:', pushErr);
@@ -117,11 +111,9 @@ async function sendRemarkNotificationHelper({
             title,
             issuerName,
             notes || 'No reason specified',
-            currentBalance.toString()
+            currentBalance.toString(),
           ],
-          buttonParams: [
-            String(facultyId)
-          ]
+          buttonParams: [String(facultyId)],
         });
         console.log('WhatsApp notification sent to:', faculty.whatsappNumber);
       } catch (waErr) {

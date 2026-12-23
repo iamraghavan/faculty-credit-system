@@ -3,6 +3,7 @@
  */
 const jwt = require('jsonwebtoken');
 const speakeasy = require('speakeasy');
+const os = require('os');
 const { setupApp, teardownApp, login, tokenFor, api, auth } = require('../../helpers/app');
 const db = require('../../helpers/db');
 const { sendEmail } = require('../../../utils/email');
@@ -416,6 +417,22 @@ describe('password change and reset', () => {
     const token = await requestResetToken('faculty2@example.org');
     await api().post(`/api/v1/auth/reset-password/${token}`).send({ password: PASSWORD });
     expect((await api().get('/api/v1/auth/profile').set(auth(attacker))).status).toBe(401);
+  });
+
+  test('password emails use their full templates when launched outside the backend directory', async () => {
+    const originalDirectory = process.cwd();
+    try {
+      process.chdir(os.tmpdir());
+      const token = await requestResetToken('faculty2@example.org');
+      expect(sendEmail.mock.calls[0][0].html).toContain('<title>Reset Your Password</title>');
+
+      const response = await api().post(`/api/v1/auth/reset-password/${token}`).send({ password: PASSWORD });
+      expect(response.status).toBe(200);
+      const confirmation = sendEmail.mock.calls.find(([mail]) => mail.subject === 'Password Changed Successfully');
+      expect(confirmation[0].html).toContain('<title>Password Reset Successful</title>');
+    } finally {
+      process.chdir(originalDirectory);
+    }
   });
 });
 

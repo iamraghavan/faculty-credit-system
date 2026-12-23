@@ -6,6 +6,7 @@ const User = require('../../Models/User');
 const Session = require('../../Models/Session');
 const { sendEmail } = require('../../utils/email');
 const { passwordPolicyError } = require('../../domain/passwordPolicy');
+const TEMPLATE_DIR = path.join(__dirname, '..', '..', 'email-templates');
 
 /**
  * Forgot Password
@@ -31,7 +32,7 @@ async function forgotPassword(req, res, next) {
 
       // Prepare Email
       const resetUrl = `${process.env.FRONTEND_URL || 'https://fcs.egspgroup.in'}/u/portal/auth/reset-password/${resetToken}`;
-      const templatePath = path.join(process.cwd(), 'email-templates', 'reset-password.html');
+      const templatePath = path.join(TEMPLATE_DIR, 'reset-password.html');
 
       let html;
       try {
@@ -107,7 +108,7 @@ async function resetPassword(req, res, next) {
     await Session.revokeAllForUser(user._id);
 
     // Send Confirmation Email
-    const templatePath = path.join(process.cwd(), 'email-templates', 'reset-success.html');
+    const templatePath = path.join(TEMPLATE_DIR, 'reset-success.html');
     let html;
     try {
       html = fs.readFileSync(templatePath, 'utf8');

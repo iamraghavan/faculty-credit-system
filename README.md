@@ -30,6 +30,7 @@ corepack pnpm test:server        # API on http://127.0.0.1:5050 with test data
 
 `test:server` starts the real app against **DynamoDB Local** with fake credentials, seeded test users,
 and email / WhatsApp / GitHub / Firebase replaced by fakes. All outgoing internet traffic is blocked.
+DynamoDB Local uses port 8001 so it can run beside the local app API on port 8000.
 
 Test accounts (password `Test-Passw0rd-123!`):
 

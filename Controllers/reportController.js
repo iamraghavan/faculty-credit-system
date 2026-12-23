@@ -5,6 +5,21 @@ const { createExcelReport, createPdfReport, createHtmlReport } = require('../uti
 const { createShortLink } = require('../utils/urlHelper');
 const { createExportVerification } = require('../utils/exportVerification');
 
+function summarizeByAcademicYear(credits) {
+  const years = new Map();
+  for (const credit of credits) {
+    const academicYear = credit.academicYear || 'Unspecified';
+    if (!years.has(academicYear)) years.set(academicYear, { academicYear, count: 0, positive: 0, negative: 0, net: 0 });
+    const row = years.get(academicYear);
+    const points = Number(credit.points) || 0;
+    row.count += 1;
+    row.net += points;
+    if (credit.type === 'positive') row.positive += Math.abs(points);
+    if (credit.type === 'negative') row.negative += Math.abs(points);
+  }
+  return [...years.values()].sort((a, b) => b.academicYear.localeCompare(a.academicYear));
+}
+
 /**
  * Get Report Data (JSON)
  * Used to populate frontend tables with filters
@@ -48,6 +63,8 @@ async function getReportData(req, res, next) {
       });
     }
 
+    const yearBreakdown = summarizeByAcademicYear(credits);
+
     if (view === 'ranking') {
       // Aggregate by faculty
       const facultyMap = {};
@@ -87,6 +104,8 @@ async function getReportData(req, res, next) {
         success: true,
         count: ranking.length,
         view: 'ranking',
+        academicYear: academicYear || 'all',
+        yearBreakdown,
         data: ranking,
       });
     }
@@ -96,6 +115,8 @@ async function getReportData(req, res, next) {
       success: true,
       count: credits.length,
       view: 'transactions',
+      academicYear: academicYear || 'all',
+      yearBreakdown,
       data: credits,
     });
   } catch (err) {
@@ -242,6 +263,8 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
       });
     }
 
+    const yearBreakdown = summarizeByAcademicYear(data);
+
     if (view === 'ranking') {
       const facultyMap = {};
       data.forEach((c) => {
@@ -279,7 +302,9 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
 
     const metadata = {
       level: level || 'College',
-      title: `${(level || 'College').toUpperCase()} Credit Report ${id ? `- ${id}` : ''}`,
+      title: `${(level || 'College').toUpperCase()} Credit Report ${id ? `- ${id}` : ''} - ${academicYear && academicYear !== 'all' ? academicYear : 'All Academic Years'}`,
+      academicYear: academicYear && academicYear !== 'all' ? academicYear : 'All Academic Years',
+      yearBreakdown,
       date: new Date().toLocaleString(),
       generatedBy: generatedBy || 'Administrative System',
     };

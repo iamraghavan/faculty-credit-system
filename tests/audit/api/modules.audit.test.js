@@ -278,6 +278,36 @@ describe('reports and exports', () => {
     expect(res.status).toBe(200);
   });
 
+  test('overall report includes multiple academic years and exports their breakdown', async () => {
+    const original = await db.get('credits', db.CREDIT.f1PosPending);
+    await db.put('credits', { ...original, academicYear: '2024-2025' });
+    try {
+      const overall = await api().get('/api/v1/reports?academicYear=all').set(auth(T.admin));
+      const year = await api().get('/api/v1/reports?academicYear=2024-2025').set(auth(T.admin));
+      expect(overall.status).toBe(200);
+      expect(overall.body.count).toBeGreaterThan(year.body.count);
+      expect(year.body.data.every((credit) => credit.academicYear === '2024-2025')).toBe(true);
+      expect(overall.body.yearBreakdown.map((row) => row.academicYear)).toEqual(
+        expect.arrayContaining(['2025-2026', '2024-2025']),
+      );
+      expect(overall.body.yearBreakdown.reduce((sum, row) => sum + row.count, 0)).toBe(overall.body.count);
+
+      const html = await api().get('/api/v1/reports/download?format=html&academicYear=all').set(auth(T.admin));
+      expect(html.status).toBe(200);
+      expect(html.text).toContain('All Academic Years');
+      expect(html.text).toContain('2024-2025');
+      expect(html.text).toContain('2025-2026');
+      const pdf = await api().get('/api/v1/reports/download?format=pdf&academicYear=all').set(auth(T.admin));
+      const excel = await api().get('/api/v1/reports/download?format=excel&academicYear=all').set(auth(T.admin));
+      expect(pdf.status).toBe(200);
+      expect(pdf.headers['content-type']).toMatch(/pdf/);
+      expect(excel.status).toBe(200);
+      expect(excel.headers['content-type']).toMatch(/spreadsheet/);
+    } finally {
+      await db.put('credits', original);
+    }
+  });
+
   test('[FIXED SEC-04] report "share link" no longer contains the admin login token', async () => {
     const res = await api().get('/api/v1/reports/download?format=pdf&share=true').set(auth(T.admin));
     const id = res.body.shareLink.split('/s/')[1];

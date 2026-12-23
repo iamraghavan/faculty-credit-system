@@ -37,7 +37,8 @@ describe('signed export verification', () => {
   test('rejects a tampered signature', async () => {
     const { createExportVerification, verifyExportToken } = require('../../utils/exportVerification');
     const verification = await createExportVerification({
-      documentType: 'report', content: { total: 1 },
+      documentType: 'report',
+      content: { total: 1 },
     });
     const tampered = `${verification.token.slice(0, -1)}${verification.token.endsWith('a') ? 'b' : 'a'}`;
     expect(verifyExportToken(tampered)).toEqual({ valid: false, reason: 'invalid_signature' });
@@ -46,8 +47,20 @@ describe('signed export verification', () => {
   test('embeds a verification sheet and QR image in Excel reports', async () => {
     const { createExportVerification } = require('../../utils/exportVerification');
     const { createExcelReport } = require('../../utils/reportUtils');
-    const data = [{ facultyID: 'F-100', name: 'Example Faculty', department: 'CSE', positive: 4, negative: 1, total: 3, count: 2 }];
-    const metadata = { title: 'Test Report', level: 'faculty', date: 'now', generatedBy: 'Test' };
+    const data = [
+      { facultyID: 'F-100', name: 'Example Faculty', department: 'CSE', positive: 4, negative: 1, total: 3, count: 2 },
+    ];
+    const metadata = {
+      title: 'Test Report - All Academic Years',
+      level: 'faculty',
+      academicYear: 'All Academic Years',
+      date: 'now',
+      generatedBy: 'Test',
+      yearBreakdown: [
+        { academicYear: '2025-2026', count: 1, positive: 4, negative: 0, net: 4 },
+        { academicYear: '2024-2025', count: 1, positive: 0, negative: 1, net: -1 },
+      ],
+    };
     const verification = await createExportVerification({ documentType: 'test_report', content: { data, metadata } });
     const buffer = await createExcelReport(data, metadata, 'ranking', verification);
     const workbook = new ExcelJS.Workbook();
@@ -55,6 +68,8 @@ describe('signed export verification', () => {
     expect(workbook.getWorksheet('Verification')).toBeTruthy();
     expect(workbook.getWorksheet('Verification').getCell('B3').value).toBe(verification.documentId);
     expect(workbook.getWorksheet('Verification').getImages()).toHaveLength(1);
+    expect(workbook.getWorksheet('Summary').getCell('B4').value).toBe('All Academic Years');
+    expect(workbook.getWorksheet('Academic Years').getCell('A3').value).toBe('2024-2025');
   });
 
   test('creates a protected operational export and neutralizes spreadsheet formulas', async () => {
@@ -69,12 +84,24 @@ describe('signed export verification', () => {
       },
     };
     const res = {
-      setHeader(name, value) { headers[name] = value; },
-      send(buffer) { sentBuffer = buffer; return this; },
-      status(code) { this.statusCode = code; return this; },
-      json(body) { throw new Error(`Unexpected response: ${this.statusCode} ${JSON.stringify(body)}`); },
+      setHeader(name, value) {
+        headers[name] = value;
+      },
+      send(buffer) {
+        sentBuffer = buffer;
+        return this;
+      },
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(body) {
+        throw new Error(`Unexpected response: ${this.statusCode} ${JSON.stringify(body)}`);
+      },
     };
-    await createOfficialExcel(req, res, error => { throw error; });
+    await createOfficialExcel(req, res, (error) => {
+      throw error;
+    });
     expect(headers['X-FCS-Document-ID']).toMatch(/^FCS-/);
     const workbook = new ExcelJS.Workbook();
     await workbook.xlsx.load(sentBuffer);
