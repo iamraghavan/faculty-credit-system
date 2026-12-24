@@ -308,6 +308,70 @@ describe('reports and exports', () => {
     }
   });
 
+  test('institution, college, department, faculty, year, status and inclusive dates select the same export data', async () => {
+    const settings = (await api().get('/api/v1/settings').set(auth(T.admin))).body.data;
+    const collegeA = settings.colleges[0];
+    const collegeB = settings.colleges.find((item) => item.name !== collegeA.name);
+    const idA = db.CREDIT.f1PosApproved;
+    const idB = db.CREDIT.f2PosPending;
+    const originalA = await db.get('credits', idA);
+    const originalB = await db.get('credits', idB);
+    const department = collegeA.departments[0].name;
+    await db.put('credits', {
+      ...originalA,
+      academicYear: '2025-2026',
+      createdAt: '2025-06-15T23:59:00.000Z',
+      facultySnapshot: { ...originalA.facultySnapshot, college: collegeA.name, department },
+    });
+    await db.put('credits', {
+      ...originalB,
+      academicYear: '2024-2025',
+      facultySnapshot: { ...originalB.facultySnapshot, college: collegeB.name, department },
+    });
+    try {
+      const filters = new URLSearchParams({
+        institutionId: collegeA.institutionId,
+        college: collegeA.name,
+        department,
+        facultyId: ID.faculty1,
+        academicYear: '2025-26',
+        type: 'positive',
+        status: 'approved',
+        startDate: '2025-06-15',
+        endDate: '2025-06-15',
+      });
+      const preview = await api().get(`/api/v1/reports?${filters}`).set(auth(T.admin));
+      expect(preview.status).toBe(200);
+      expect(preview.body.data.map((item) => item._id)).toEqual([idA]);
+      expect(preview.body.collegeBreakdown.map((item) => item.college)).toEqual([collegeA.name]);
+      const ranking = await api().get(`/api/v1/reports?${filters}&view=ranking`).set(auth(T.admin));
+      expect(ranking.body.count).toBe(1);
+      expect(ranking.body.data[0].faculty).toBe(ID.faculty1);
+      const html = await api().get(`/api/v1/reports/download?${filters}&format=html`).set(auth(T.admin));
+      expect(html.status).toBe(200);
+      expect(html.text).toContain(collegeA.name);
+      expect(html.text).toContain('2025-26');
+      expect(html.text).not.toContain(collegeB.name);
+      const pdf = await api().get(`/api/v1/reports/download?${filters}&format=pdf`).set(auth(T.admin));
+      const excel = await api().get(`/api/v1/reports/download?${filters}&format=excel`).set(auth(T.admin));
+      expect(pdf.status).toBe(200);
+      expect(excel.status).toBe(200);
+      const shared = await api().get(`/api/v1/reports/download?${filters}&format=html&share=true`).set(auth(T.admin));
+      const redirect = await api().get(`/s/${shared.body.shareLink.split('/s/')[1]}`);
+      const sharedHtml = await api().get(`${new URL(redirect.headers.location).pathname}?format=html`);
+      expect(sharedHtml.status).toBe(200);
+      expect(sharedHtml.text).toContain(collegeA.name);
+      expect(sharedHtml.text).not.toContain(collegeB.name);
+      expect((await api().get('/api/v1/reports?institutionId=missing').set(auth(T.admin))).status).toBe(400);
+      expect(
+        (await api().get('/api/v1/reports?startDate=2025-06-16&endDate=2025-06-15').set(auth(T.admin))).status,
+      ).toBe(400);
+    } finally {
+      await db.put('credits', originalA);
+      await db.put('credits', originalB);
+    }
+  });
+
   test('[FIXED SEC-04] report "share link" no longer contains the admin login token', async () => {
     const res = await api().get('/api/v1/reports/download?format=pdf&share=true').set(auth(T.admin));
     const id = res.body.shareLink.split('/s/')[1];

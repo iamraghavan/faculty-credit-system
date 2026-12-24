@@ -60,6 +60,7 @@ describe('signed export verification', () => {
         { academicYear: '2025-2026', count: 1, positive: 4, negative: 0, net: 4 },
         { academicYear: '2024-2025', count: 1, positive: 0, negative: 1, net: -1 },
       ],
+      collegeBreakdown: [{ college: 'Engineering College', count: 2, positive: 4, negative: 1, net: 3 }],
     };
     const verification = await createExportVerification({ documentType: 'test_report', content: { data, metadata } });
     const buffer = await createExcelReport(data, metadata, 'ranking', verification);
@@ -68,8 +69,9 @@ describe('signed export verification', () => {
     expect(workbook.getWorksheet('Verification')).toBeTruthy();
     expect(workbook.getWorksheet('Verification').getCell('B3').value).toBe(verification.documentId);
     expect(workbook.getWorksheet('Verification').getImages()).toHaveLength(1);
-    expect(workbook.getWorksheet('Summary').getCell('B4').value).toBe('All Academic Years');
+    expect(workbook.getWorksheet('Summary').getCell('B5').value).toBe('All Academic Years');
     expect(workbook.getWorksheet('Academic Years').getCell('A3').value).toBe('2024-2025');
+    expect(workbook.getWorksheet('Colleges').getCell('A2').value).toBe('Engineering College');
   });
 
   test('creates a protected operational export and neutralizes spreadsheet formulas', async () => {

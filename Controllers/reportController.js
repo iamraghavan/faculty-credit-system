@@ -1,23 +1,151 @@
 const jwt = require('jsonwebtoken');
 const Credit = require('../Models/Credit');
-const User = require('../Models/User');
+const { getSettings } = require('../domain/applicationSettings');
 const { createExcelReport, createPdfReport, createHtmlReport } = require('../utils/reportUtils');
 const { createShortLink } = require('../utils/urlHelper');
 const { createExportVerification } = require('../utils/exportVerification');
 
+const RANKING_FIELDS = new Set(['total', 'positive', 'negative', 'count']);
+const yearKey = (value) =>
+  String(value || '').replace(/^(\d{4})-(\d{2})$/, (match, start, end) =>
+    String(Number(start) + 1).slice(-2) === end ? `${start}-${Number(start) + 1}` : match,
+  );
+
+function reportDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value)))
+    throw Object.assign(new Error('Use a valid report date (YYYY-MM-DD).'), { status: 400 });
+  const date = new Date(`${value}T00:00:00.000Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value)
+    throw Object.assign(new Error('Use a valid report date (YYYY-MM-DD).'), { status: 400 });
+  return date;
+}
+
+async function loadReportCredits(query) {
+  const filter = {};
+  if (query.type && query.type !== 'all') filter.type = query.type;
+  if (query.status && query.status !== 'all') filter.status = query.status;
+  // Every stored record is reported, including soft-deleted ones (they stay in
+  // the database with status "deleted"). Deleted records are listed but never
+  // add to points or rankings — see countsTowardTotals.
+  let credits = await Credit.find(filter);
+
+  const institutionId = query.institutionId && query.institutionId !== 'all' ? String(query.institutionId) : '';
+  const college = query.college && query.college !== 'all' ? String(query.college) : '';
+  const department =
+    query.department && query.department !== 'all'
+      ? String(query.department)
+      : query.level === 'department'
+        ? String(query.id || '')
+        : '';
+  const facultyId = query.facultyId ? String(query.facultyId) : query.level === 'faculty' ? String(query.id || '') : '';
+  let institutionName = '';
+  if (institutionId) {
+    const settings = await getSettings();
+    const institution = settings.institutions.find((item) => item.id === institutionId);
+    if (!institution) throw Object.assign(new Error('Selected institution was not found.'), { status: 400 });
+    institutionName = institution.name;
+    const names = new Set(
+      settings.colleges.filter((item) => item.institutionId === institutionId).map((item) => item.name),
+    );
+    credits = credits.filter((credit) => names.has(credit.facultySnapshot?.college));
+  }
+  if (college) credits = credits.filter((credit) => credit.facultySnapshot?.college === college);
+  if (department) credits = credits.filter((credit) => credit.facultySnapshot?.department === department);
+  if (facultyId) credits = credits.filter((credit) => String(credit.faculty) === facultyId);
+  if (query.academicYear && query.academicYear !== 'all')
+    credits = credits.filter((credit) => yearKey(credit.academicYear) === yearKey(query.academicYear));
+
+  const start = query.startDate ? reportDate(query.startDate) : null;
+  const end = query.endDate ? reportDate(query.endDate) : null;
+  if (start && end && start > end)
+    throw Object.assign(new Error('Report start date must be before the end date.'), { status: 400 });
+  if (start || end) {
+    const endExclusive = end ? new Date(end.getTime() + 86400000) : null;
+    credits = credits.filter((credit) => {
+      const date = new Date(credit.createdAt);
+      return !Number.isNaN(date.getTime()) && (!start || date >= start) && (!endExclusive || date < endExclusive);
+    });
+  }
+  return { credits, institutionName };
+}
+
+const countsTowardTotals = (credit) => credit.status !== 'deleted';
+
+function addToBreakdown(row, credit) {
+  row.count += 1;
+  if (!countsTowardTotals(credit)) {
+    row.deleted += 1;
+    return;
+  }
+  const points = Number(credit.points) || 0;
+  row.net += points;
+  if (credit.type === 'positive') row.positive += Math.abs(points);
+  if (credit.type === 'negative') row.negative += Math.abs(points);
+}
+
+function rankCredits(credits, sortBy = 'total', order = 'desc') {
+  const facultyMap = new Map();
+  for (const credit of credits.filter(countsTowardTotals)) {
+    const key = String(credit.faculty || credit.facultySnapshot?.facultyID || 'unknown');
+    if (!facultyMap.has(key))
+      facultyMap.set(key, {
+        faculty: key,
+        facultyID: credit.facultySnapshot?.facultyID || 'N/A',
+        name: credit.facultySnapshot?.name || 'Unknown',
+        department: credit.facultySnapshot?.department || 'N/A',
+        college: credit.facultySnapshot?.college || 'N/A',
+        positive: 0,
+        negative: 0,
+        total: 0,
+        count: 0,
+      });
+    const row = facultyMap.get(key);
+    const points = Number(credit.points) || 0;
+    if (credit.type === 'positive') row.positive += Math.abs(points);
+    if (credit.type === 'negative') row.negative += Math.abs(points);
+    row.total += points;
+    row.count += 1;
+  }
+  const field = RANKING_FIELDS.has(sortBy) ? sortBy : 'total';
+  const direction = order === 'asc' ? 1 : -1;
+  return [...facultyMap.values()].sort((a, b) => direction * (a[field] - b[field]) || a.name.localeCompare(b.name));
+}
+
 function summarizeByAcademicYear(credits) {
   const years = new Map();
   for (const credit of credits) {
-    const academicYear = credit.academicYear || 'Unspecified';
-    if (!years.has(academicYear)) years.set(academicYear, { academicYear, count: 0, positive: 0, negative: 0, net: 0 });
-    const row = years.get(academicYear);
-    const points = Number(credit.points) || 0;
-    row.count += 1;
-    row.net += points;
-    if (credit.type === 'positive') row.positive += Math.abs(points);
-    if (credit.type === 'negative') row.negative += Math.abs(points);
+    const academicYear = credit.academicYear ? yearKey(credit.academicYear) : 'Unspecified';
+    if (!years.has(academicYear))
+      years.set(academicYear, { academicYear, count: 0, positive: 0, negative: 0, net: 0, deleted: 0 });
+    addToBreakdown(years.get(academicYear), credit);
   }
   return [...years.values()].sort((a, b) => b.academicYear.localeCompare(a.academicYear));
+}
+
+function summarizeByCollege(credits) {
+  const colleges = new Map();
+  for (const credit of credits) {
+    const college = credit.facultySnapshot?.college || 'Unspecified';
+    if (!colleges.has(college))
+      colleges.set(college, { college, count: 0, positive: 0, negative: 0, net: 0, deleted: 0 });
+    addToBreakdown(colleges.get(college), credit);
+  }
+  return [...colleges.values()].sort((a, b) => b.count - a.count || a.college.localeCompare(b.college));
+}
+
+function summarizeByDepartment(credits) {
+  const departments = new Map();
+  for (const credit of credits) {
+    const college = credit.facultySnapshot?.college || 'Unspecified';
+    const department = credit.facultySnapshot?.department || 'Unspecified';
+    const key = `${college}\u0000${department}`;
+    if (!departments.has(key))
+      departments.set(key, { college, department, count: 0, positive: 0, negative: 0, net: 0, deleted: 0 });
+    addToBreakdown(departments.get(key), credit);
+  }
+  return [...departments.values()].sort(
+    (a, b) => b.count - a.count || a.college.localeCompare(b.college) || a.department.localeCompare(b.department),
+  );
 }
 
 /**
@@ -26,86 +154,20 @@ function summarizeByAcademicYear(credits) {
  */
 async function getReportData(req, res, next) {
   try {
-    const {
-      level,
-      id,
-      academicYear,
-      startDate,
-      endDate,
-      type,
-      status,
-      view = 'transactions',
-      sortBy = 'total',
-      order = 'desc',
-    } = req.query;
-
-    let filter = {};
-    if (academicYear && academicYear !== 'all') filter.academicYear = academicYear;
-    if (type && type !== 'all') filter.type = type;
-    if (status && status !== 'all') filter.status = status;
-
-    let credits = await Credit.find(filter);
-
-    // Apply Level Filtering
-    if (level === 'department' && id) {
-      credits = credits.filter((c) => c.facultySnapshot?.department === id);
-    } else if (level === 'faculty' && id) {
-      credits = credits.filter((c) => c.faculty === id);
-    }
-
-    // Date filtering
-    if (startDate || endDate) {
-      credits = credits.filter((c) => {
-        const d = new Date(c.createdAt);
-        if (startDate && d < new Date(startDate)) return false;
-        if (endDate && d > new Date(endDate)) return false;
-        return true;
-      });
-    }
-
+    const { credits } = await loadReportCredits(req.query);
     const yearBreakdown = summarizeByAcademicYear(credits);
-
-    if (view === 'ranking') {
-      // Aggregate by faculty
-      const facultyMap = {};
-      credits.forEach((c) => {
-        const fId = c.faculty;
-        if (!facultyMap[fId]) {
-          facultyMap[fId] = {
-            faculty: fId,
-            facultyID: c.facultySnapshot?.facultyID || 'N/A',
-            name: c.facultySnapshot?.name || 'Unknown',
-            department: c.facultySnapshot?.department || 'N/A',
-            college: c.facultySnapshot?.college || 'N/A',
-            positive: 0,
-            negative: 0,
-            total: 0,
-            count: 0,
-          };
-        }
-        const pts = Number(c.points) || 0;
-        if (c.type === 'positive') facultyMap[fId].positive += pts;
-        else if (c.type === 'negative') facultyMap[fId].negative += Math.abs(pts);
-
-        facultyMap[fId].total += pts;
-        facultyMap[fId].count += 1;
-      });
-
-      let ranking = Object.values(facultyMap);
-
-      // Sorting
-      ranking.sort((a, b) => {
-        const valA = a[sortBy] || 0;
-        const valB = b[sortBy] || 0;
-        return order === 'asc' ? valA - valB : valB - valA;
-      });
-
+    const collegeBreakdown = summarizeByCollege(credits);
+    const departmentBreakdown = summarizeByDepartment(credits);
+    if (req.query.view === 'ranking') {
+      const ranking = rankCredits(credits, req.query.sortBy, req.query.order);
       return res.json({
         success: true,
         count: ranking.length,
         view: 'ranking',
-        academicYear: academicYear || 'all',
+        academicYear: req.query.academicYear || 'all',
         yearBreakdown,
+        collegeBreakdown,
+        departmentBreakdown,
         data: ranking,
       });
     }
@@ -115,8 +177,10 @@ async function getReportData(req, res, next) {
       success: true,
       count: credits.length,
       view: 'transactions',
-      academicYear: academicYear || 'all',
+      academicYear: req.query.academicYear || 'all',
       yearBreakdown,
+      collegeBreakdown,
+      departmentBreakdown,
       data: credits,
     });
   } catch (err) {
@@ -135,6 +199,10 @@ const SHARE_PURPOSE = 'report-share';
 const REPORT_QUERY_KEYS = [
   'level',
   'id',
+  'institutionId',
+  'college',
+  'department',
+  'facultyId',
   'academicYear',
   'startDate',
   'endDate',
@@ -239,72 +307,44 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
       sortBy = 'total',
       order = 'desc',
     } = query;
-
-    // Reuse filter logic
-    let filter = {};
-    if (academicYear && academicYear !== 'all') filter.academicYear = academicYear;
-    if (type && type !== 'all') filter.type = type;
-    if (status && status !== 'all') filter.status = status;
-
-    let data = await Credit.find(filter);
-
-    if (level === 'department' && id) {
-      data = data.filter((c) => c.facultySnapshot?.department === id);
-    } else if (level === 'faculty' && id) {
-      data = data.filter((c) => c.faculty === id);
-    }
-
-    if (startDate || endDate) {
-      data = data.filter((c) => {
-        const d = new Date(c.createdAt);
-        if (startDate && d < new Date(startDate)) return false;
-        if (endDate && d > new Date(endDate)) return false;
-        return true;
-      });
-    }
-
-    const yearBreakdown = summarizeByAcademicYear(data);
-
-    if (view === 'ranking') {
-      const facultyMap = {};
-      data.forEach((c) => {
-        const fId = c.faculty;
-        if (!facultyMap[fId]) {
-          facultyMap[fId] = {
-            faculty: fId,
-            facultyID: c.facultySnapshot?.facultyID || 'N/A',
-            name: c.facultySnapshot?.name || 'Unknown',
-            department: c.facultySnapshot?.department || 'N/A',
-            college: c.facultySnapshot?.college || 'N/A',
-            positive: 0,
-            negative: 0,
-            total: 0,
-            count: 0,
-          };
-        }
-        const pts = Number(c.points) || 0;
-        if (pts > 0) facultyMap[fId].positive += pts;
-        else facultyMap[fId].negative += Math.abs(pts);
-        facultyMap[fId].total += pts;
-        facultyMap[fId].count += 1;
-      });
-      data = Object.values(facultyMap);
-      data.sort((a, b) => {
-        const valA = a[sortBy] || 0;
-        const valB = b[sortBy] || 0;
-        return order === 'asc' ? valA - valB : valB - valA;
-      });
-    }
+    const { credits, institutionName } = await loadReportCredits(query);
+    const yearBreakdown = summarizeByAcademicYear(credits);
+    const collegeBreakdown = summarizeByCollege(credits);
+    const departmentBreakdown = summarizeByDepartment(credits);
+    const data = view === 'ranking' ? rankCredits(credits, sortBy, order) : credits;
 
     if (data.length === 0) {
       return res.status(404).json({ success: false, message: 'No data to report' });
     }
 
+    const scope =
+      [
+        institutionName,
+        query.college,
+        query.department,
+        query.facultyId ? credits[0]?.facultySnapshot?.name || query.facultyId : '',
+      ]
+        .filter((item) => item && item !== 'all')
+        .join(' / ') ||
+      id ||
+      'All institutions';
+    const filterDescription =
+      [
+        type && type !== 'all' ? `Type: ${type}` : '',
+        status && status !== 'all' ? `Status: ${status}` : '',
+        startDate || endDate ? `Dates: ${startDate || 'earliest'} to ${endDate || 'latest'}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ') || 'All credit types and statuses (deleted records are listed but excluded from points)';
     const metadata = {
-      level: level || 'College',
-      title: `${(level || 'College').toUpperCase()} Credit Report ${id ? `- ${id}` : ''} - ${academicYear && academicYear !== 'all' ? academicYear : 'All Academic Years'}`,
+      level: level || 'overall',
+      title: `${(level || 'Overall').toUpperCase()} Credit Report - ${academicYear && academicYear !== 'all' ? academicYear : 'All Academic Years'}`,
+      scope,
+      filterDescription,
       academicYear: academicYear && academicYear !== 'all' ? academicYear : 'All Academic Years',
       yearBreakdown,
+      collegeBreakdown,
+      departmentBreakdown,
       date: new Date().toLocaleString(),
       generatedBy: generatedBy || 'Administrative System',
     };
@@ -319,11 +359,12 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
           }
         : {
             records: data.length,
+            deletedRecords: data.filter((item) => !countsTowardTotals(item)).length,
             positive: data
-              .filter((item) => item.type === 'positive')
+              .filter((item) => countsTowardTotals(item) && item.type === 'positive')
               .reduce((sum, item) => sum + Math.abs(Number(item.points) || 0), 0),
             negative: data
-              .filter((item) => item.type === 'negative')
+              .filter((item) => countsTowardTotals(item) && item.type === 'negative')
               .reduce((sum, item) => sum + Math.abs(Number(item.points) || 0), 0),
           };
 
