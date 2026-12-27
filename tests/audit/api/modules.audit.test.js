@@ -528,6 +528,87 @@ describe('reports and exports', () => {
     expect((await api().get('/api/v1/admin/faculty-ledger/ranking').set(auth(T.admin))).status).toBe(200);
   });
 
+  test('faculty ranking Excel follows academic-cycle and search filters and traces appeal adjustments', async () => {
+    const ExcelJS = require('exceljs');
+    const id = db.CREDIT.f1NegAppealed;
+    const original = await db.get('credits', id);
+    await db.put('credits', {
+      ...original,
+      academicYear: '2024-2025',
+      points: -9,
+      appealHistory: [
+        {
+          status: 'rejected',
+          reason: 'First request',
+          notes: 'Earlier decision',
+          createdAt: '2025-01-01T00:00:00.000Z',
+          updatedAt: '2025-01-02T00:00:00.000Z',
+        },
+      ],
+      appeal: {
+        status: 'accepted',
+        reason: 'Corrected evidence',
+        notes: 'Deduction removed',
+        createdAt: '2025-02-01T00:00:00.000Z',
+        updatedAt: '2025-02-02T00:00:00.000Z',
+      },
+    });
+    const workbookFor = async (url) => {
+      const response = await api()
+        .get(url)
+        .set(auth(T.admin))
+        .buffer(true)
+        .parse((stream, callback) => {
+          const chunks = [];
+          stream.on('data', (chunk) => chunks.push(chunk));
+          stream.on('end', () => callback(null, Buffer.concat(chunks)));
+        });
+      expect(response.status).toBe(200);
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(response.body);
+      return workbook;
+    };
+    try {
+      const allYears = await api().get('/api/v1/admin/faculty-ledger/ranking').set(auth(T.admin));
+      expect(allYears.body.data.options.academicYears).toEqual(expect.arrayContaining(['2024-2025', '2025-2026']));
+      const selectedYear = await api()
+        .get('/api/v1/admin/faculty-ledger/ranking?academicYear=2024-2025&search=faculty1')
+        .set(auth(T.admin));
+      expect(selectedYear.body.data.rows).toHaveLength(1);
+      expect(selectedYear.body.data.rows[0].negativePoints).toBe(0);
+
+      for (const url of [
+        '/api/v1/admin/faculty-ledger/ranking/export?format=excel&academicYear=all&search=faculty1',
+        '/api/v1/reports/download?format=excel&view=ranking&academicYear=all&facultyId=' + ID.faculty1,
+      ]) {
+        const workbook = await workbookFor(url);
+        const calculations = workbook.getWorksheet('Credit Calculations');
+        const appealHistory = workbook.getWorksheet('Faculty Appeal History');
+        const accepted = workbook.getWorksheet('Accepted Appeal History');
+        expect(calculations).toBeTruthy();
+        expect(appealHistory).toBeTruthy();
+        expect(accepted).toBeTruthy();
+        const creditRow = calculations
+          .getRows(2, calculations.rowCount - 1)
+          .find((row) => row.getCell('F').value === id);
+        expect(creditRow.getCell('L').value.result).toBe(9);
+        expect(creditRow.getCell('M').value.formula).toMatch(/^MAX\(0,-K\d+\)$/);
+        expect(Number(creditRow.getCell('M').value.result || 0)).toBe(0);
+        expect(creditRow.getCell('N').value.result).toBe(9);
+        expect(appealHistory.getColumn('M').values).toEqual(expect.arrayContaining(['accepted', 'rejected']));
+        expect(accepted.getCell('M2').value).toBe('accepted');
+        expect(accepted.getCell('Q2').value).toBe('2025-02-02T00:00:00.000Z');
+      }
+      const filtered = await workbookFor(
+        '/api/v1/admin/faculty-ledger/ranking/export?format=excel&academicYear=2024-2025&search=faculty1',
+      );
+      expect(filtered.getWorksheet('Credit Calculations').getColumn('G').values).not.toContain('2025-2026');
+      expect(filtered.getWorksheet('Faculty Ranking').getCell('D3').value).toBe('2024-2025');
+    } finally {
+      await db.put('credits', original);
+    }
+  });
+
   test('ledger exports (PDF and Excel) are produced', async () => {
     for (const format of ['pdf', 'excel']) {
       const res = await api()

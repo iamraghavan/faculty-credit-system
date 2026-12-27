@@ -2,6 +2,7 @@ const PDFDocument = require('pdfkit');
 const ExcelJS = require('exceljs');
 const path = require('path');
 const { addExcelVerificationSheet, addPdfVerification } = require('./exportVerification');
+const { buildFacultyRankingAudit, addFacultyRankingAuditSheets, rankingFormula } = require('./facultyRankingAudit');
 
 /**
  * Generate Excel Report Buffer
@@ -100,16 +101,43 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
 
   // 2. Data Sheet
   let details;
+  const rankingAudit =
+    view === 'ranking'
+      ? buildFacultyRankingAudit(
+          metadata.rankingCredits || [],
+          new Map(
+            data.map((row) => [
+              String(row.faculty),
+              {
+                facultyID: row.facultyID,
+                name: row.name,
+                college: row.college,
+                department: row.department,
+              },
+            ]),
+          ),
+        )
+      : null;
   if (view === 'ranking') {
-    details = data.map((item) => ({
-      'Faculty ID': item.facultyID || 'N/A',
-      Name: item.name || 'N/A',
-      Department: item.department || 'N/A',
-      'Positive Credits': item.positive || 0,
-      'Negative Credits': item.negative || 0,
-      'Total Net Credits': item.total || 0,
-      'Activity Count': item.count || 0,
-    }));
+    details = data.map((item) => {
+      const summary = rankingAudit.byFaculty.get(String(item.faculty)) || {};
+      return {
+        'Faculty ID': item.facultyID || 'N/A',
+        Name: item.name || 'N/A',
+        Department: item.department || 'N/A',
+        'Positive Credits': item.positive || 0,
+        'Negative Credits': item.negative || 0,
+        'Total Net Credits': item.total || 0,
+        'Activity Count': item.count || 0,
+        College: item.college || 'N/A',
+        'Faculty Key': item.faculty,
+        'Recorded Deduction': summary.recordedDeduction || 0,
+        'Accepted Appeals': summary.acceptedAppeals || 0,
+        'Deduction Adjustment': (summary.recordedDeduction || 0) - (item.negative || 0),
+        'Appeal Events': summary.appealEvents || 0,
+        'Last Decision At': summary.lastDecisionAt || '',
+      };
+    });
   } else {
     details = data.map((item) => ({
       'Credit ID': item._id || 'N/A',
@@ -141,6 +169,31 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
     detailsWs.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
     detailsWs.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF001B70' } };
     detailsWs.views = [{ state: 'frozen', ySplit: 1 }];
+    if (rankingAudit) {
+      const lastDetailRow = addFacultyRankingAuditSheets(wb, rankingAudit);
+      data.forEach((item, index) => {
+        const row = detailsWs.getRow(index + 2);
+        const number = row.number;
+        const key = `I${number}`;
+        const summary = rankingAudit.byFaculty.get(String(item.faculty)) || {};
+        row.getCell('D').value = {
+          formula: `SUMIFS('Credit Calculations'!$K$2:$K$${lastDetailRow},'Credit Calculations'!$A$2:$A$${lastDetailRow},${key},'Credit Calculations'!$H$2:$H$${lastDetailRow},"positive")`,
+          result: item.positive || 0,
+        };
+        row.getCell('E').value = { formula: rankingFormula(key, 'M', lastDetailRow), result: item.negative || 0 };
+        row.getCell('F').value = { formula: `D${number}-E${number}`, result: item.total || 0 };
+        row.getCell('J').value = {
+          formula: rankingFormula(key, 'L', lastDetailRow),
+          result: summary.recordedDeduction || 0,
+        };
+        row.getCell('L').value = {
+          formula: `J${number}-E${number}`,
+          result: (summary.recordedDeduction || 0) - (item.negative || 0),
+        };
+      });
+      detailsWs.getColumn('I').hidden = true;
+      detailsWs.autoFilter = { from: 'A1', to: 'N1' };
+    }
   } else {
     detailsWs.addRow(['No records matched the selected report filters.']);
   }

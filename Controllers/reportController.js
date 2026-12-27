@@ -450,6 +450,7 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
       collegeBreakdown,
       departmentBreakdown,
       ...details,
+      ...(view === 'ranking' ? { rankingCredits: credits } : {}),
       date: new Date().toLocaleString(),
       generatedBy: generatedBy || 'Administrative System',
     };
