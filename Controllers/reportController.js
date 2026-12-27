@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const Credit = require('../Models/Credit');
+const User = require('../Models/User');
 const { getSettings } = require('../domain/applicationSettings');
 const { createExcelReport, createPdfReport, createHtmlReport } = require('../utils/reportUtils');
 const { createShortLink } = require('../utils/urlHelper');
@@ -8,9 +9,45 @@ const { creditImpact } = require('../domain/creditAccounting');
 
 const RANKING_FIELDS = new Set(['total', 'positive', 'negative', 'count']);
 const yearKey = (value) =>
-  String(value || '').replace(/^(\d{4})-(\d{2})$/, (match, start, end) =>
-    String(Number(start) + 1).slice(-2) === end ? `${start}-${Number(start) + 1}` : match,
-  );
+  String(value || '')
+    .trim()
+    .replace(/^(\d{4})-(\d{2})$/, (match, start, end) =>
+      String(Number(start) + 1).slice(-2) === end ? `${start}-${Number(start) + 1}` : match,
+    );
+
+// academicYear is "all", one year, or a comma-separated list ("2025-26,2026-27").
+function selectedYears(value) {
+  const years = String(value || '')
+    .split(',')
+    .map(yearKey)
+    .filter((year) => year && year !== 'all');
+  return years.length ? [...new Set(years)].sort().reverse() : null;
+}
+
+// The app writes years as "2025-26"; filters compare the long form.
+const yearLabelOf = (year) => year.replace(/^(\d{4})-\d{2}(\d{2})$/, '$1-$2');
+
+function positiveInt(value, name, max) {
+  if (value === undefined || value === '' || value === 'all') return null;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 0 || number > max)
+    throw Object.assign(new Error(`${name} must be a whole number between 0 and ${max}.`), { status: 400 });
+  return number;
+}
+
+// Excel sheets and PDF sections an export can include. Summary is always included.
+const EXPORT_SECTIONS = ['breakdowns', 'records', 'negatives', 'appeals', 'audit'];
+function exportSections(value) {
+  if (!value || value === 'all') return new Set(EXPORT_SECTIONS);
+  if (value === 'none') return new Set();
+  const sections = String(value)
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const unknown = sections.filter((item) => !EXPORT_SECTIONS.includes(item));
+  if (unknown.length) throw Object.assign(new Error(`Unknown export section: ${unknown.join(', ')}.`), { status: 400 });
+  return new Set(sections);
+}
 
 function reportDate(value) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value)))
@@ -40,15 +77,16 @@ async function loadReportCredits(query) {
         : '';
   const facultyId = query.facultyId ? String(query.facultyId) : query.level === 'faculty' ? String(query.id || '') : '';
   let institutionName = '';
+  let institutionColleges = null;
   if (institutionId) {
     const settings = await getSettings();
     const institution = settings.institutions.find((item) => item.id === institutionId);
     if (!institution) throw Object.assign(new Error('Selected institution was not found.'), { status: 400 });
     institutionName = institution.name;
-    const names = new Set(
+    institutionColleges = new Set(
       settings.colleges.filter((item) => item.institutionId === institutionId).map((item) => item.name),
     );
-    credits = credits.filter((credit) => names.has(credit.facultySnapshot?.college));
+    credits = credits.filter((credit) => institutionColleges.has(credit.facultySnapshot?.college));
   }
   if (college) credits = credits.filter((credit) => credit.facultySnapshot?.college === college);
   if (department) credits = credits.filter((credit) => credit.facultySnapshot?.department === department);
@@ -64,8 +102,8 @@ async function loadReportCredits(query) {
       return String(credit.appeal?.status || '').toLowerCase() === selected;
     });
   }
-  if (query.academicYear && query.academicYear !== 'all')
-    credits = credits.filter((credit) => yearKey(credit.academicYear) === yearKey(query.academicYear));
+  const years = selectedYears(query.academicYear);
+  if (years) credits = credits.filter((credit) => years.includes(yearKey(credit.academicYear)));
 
   const start = query.startDate ? reportDate(query.startDate) : null;
   const end = query.endDate ? reportDate(query.endDate) : null;
@@ -78,7 +116,7 @@ async function loadReportCredits(query) {
       return !Number.isNaN(date.getTime()) && (!start || date >= start) && (!endExclusive || date < endExclusive);
     });
   }
-  return { credits, institutionName };
+  return { credits, institutionName, institutionColleges };
 }
 
 const countsTowardTotals = (credit) => credit.status !== 'deleted';
@@ -102,32 +140,112 @@ function addToBreakdown(row, credit) {
   if (credit.type === 'negative') row.negative += Math.abs(points);
 }
 
-function rankCredits(credits, sortBy = 'total', order = 'desc') {
+function emptyRankingRow(key, person) {
+  return {
+    faculty: key,
+    facultyID: person.facultyID || 'N/A',
+    name: person.name || 'Unknown',
+    department: person.department || 'N/A',
+    college: person.college || 'N/A',
+    positive: 0, // approved positive points
+    negative: 0, // effective deductions (accepted appeals and revoked credits count zero)
+    total: 0, // net = positive - negative
+    count: 0, // credits that changed the score
+    records: 0, // every non-deleted credit in the filter, scoring or not
+    pendingPositive: 0, // positive points still waiting for approval (not in the score)
+    pendingAppeals: 0, // deductions under appeal (still in the score until decided)
+    acceptedAppeals: 0,
+  };
+}
+
+/**
+ * Faculty ranking.
+ * Score = approved positive points − effective deductions (see creditImpact).
+ * Ties share a rank (1, 2, 2, 4) on the selected field. Within a tie the order is
+ * higher net, then fewer deductions, then name, so the list is stable.
+ * `roster` (optional) adds faculty with no credits in the filter, ranked at zero.
+ */
+function rankCredits(
+  credits,
+  { sortBy = 'total', order = 'desc', roster = null, minActivities = null, top = null } = {},
+) {
   const facultyMap = new Map();
+  for (const person of roster || []) {
+    const key = String(person._id);
+    facultyMap.set(key, emptyRankingRow(key, person));
+  }
   for (const credit of credits.filter(countsTowardTotals)) {
     const key = String(credit.faculty || credit.facultySnapshot?.facultyID || 'unknown');
-    if (!facultyMap.has(key))
-      facultyMap.set(key, {
-        faculty: key,
-        facultyID: credit.facultySnapshot?.facultyID || 'N/A',
-        name: credit.facultySnapshot?.name || 'Unknown',
-        department: credit.facultySnapshot?.department || 'N/A',
-        college: credit.facultySnapshot?.college || 'N/A',
-        positive: 0,
-        negative: 0,
-        total: 0,
-        count: 0,
-      });
+    if (!facultyMap.has(key)) facultyMap.set(key, emptyRankingRow(key, credit.facultySnapshot || {}));
     const row = facultyMap.get(key);
-    const points = impactOf(credit).points;
-    if (credit.type === 'positive') row.positive += Math.abs(points);
-    if (credit.type === 'negative') row.negative += Math.abs(points);
+    const { points } = impactOf(credit);
+    const type = String(credit.type || '').toLowerCase();
+    if (type === 'positive') row.positive += Math.max(points, 0);
+    if (type === 'negative') row.negative += Math.abs(Math.min(points, 0));
+    if (type === 'positive' && credit.status === 'pending') row.pendingPositive += Math.abs(Number(credit.points) || 0);
+    if (type === 'negative' && credit.appeal?.status === 'pending') row.pendingAppeals += 1;
+    if (credit.appeal?.status === 'accepted') row.acceptedAppeals += 1;
     row.total += points;
-    row.count += 1;
+    row.records += 1;
+    if (points !== 0) row.count += 1;
   }
+
   const field = RANKING_FIELDS.has(sortBy) ? sortBy : 'total';
   const direction = order === 'asc' ? 1 : -1;
-  return [...facultyMap.values()].sort((a, b) => direction * (a[field] - b[field]) || a.name.localeCompare(b.name));
+  let rows = [...facultyMap.values()];
+  if (minActivities) rows = rows.filter((row) => row.count >= minActivities);
+  rows.sort(
+    (a, b) =>
+      direction * (a[field] - b[field]) || b.total - a.total || a.negative - b.negative || a.name.localeCompare(b.name),
+  );
+  rows.forEach((row, index) => {
+    row.rank = index > 0 && rows[index - 1][field] === row[field] ? rows[index - 1].rank : index + 1;
+  });
+  return top ? rows.filter((row) => row.rank <= top) : rows;
+}
+
+// Active faculty in the report scope, so faculty with no credits can be ranked at zero.
+async function loadFacultyRoster(query, institutionColleges) {
+  const users = await User.find({ role: 'faculty' });
+  const college = query.college && query.college !== 'all' ? String(query.college) : '';
+  const department = query.department && query.department !== 'all' ? String(query.department) : '';
+  const facultyId = query.facultyId ? String(query.facultyId) : '';
+  return users.filter(
+    (user) =>
+      user.isActive !== false &&
+      (!institutionColleges || institutionColleges.has(user.college)) &&
+      (!college || user.college === college) &&
+      (!department || user.department === department) &&
+      (!facultyId || String(user._id) === facultyId),
+  );
+}
+
+async function buildRanking(query, credits, institutionColleges) {
+  const roster = query.includeZero === 'true' ? await loadFacultyRoster(query, institutionColleges) : null;
+  return rankCredits(credits, {
+    sortBy: query.sortBy,
+    order: query.order,
+    roster,
+    minActivities: positiveInt(query.minActivities, 'Minimum activities', 10000),
+    top: positiveInt(query.top, 'Top', 10000),
+  });
+}
+
+function rankingSummary(rows) {
+  const scored = rows.filter((row) => row.count > 0);
+  return {
+    faculty: rows.length,
+    withScore: scored.length,
+    withoutCredits: rows.length - scored.length,
+    positive: rows.reduce((sum, row) => sum + row.positive, 0),
+    negative: rows.reduce((sum, row) => sum + row.negative, 0),
+    net: rows.reduce((sum, row) => sum + row.total, 0),
+    average: rows.length ? Number((rows.reduce((sum, row) => sum + row.total, 0) / rows.length).toFixed(2)) : 0,
+    highest: rows.length ? Math.max(...rows.map((row) => row.total)) : 0,
+    lowest: rows.length ? Math.min(...rows.map((row) => row.total)) : 0,
+    pendingPositive: rows.reduce((sum, row) => sum + row.pendingPositive, 0),
+    pendingAppeals: rows.reduce((sum, row) => sum + row.pendingAppeals, 0),
+  };
 }
 
 function summarizeByAcademicYear(credits) {
@@ -239,18 +357,21 @@ function negativeAndAppealDetails(credits) {
  */
 async function getReportData(req, res, next) {
   try {
-    const { credits } = await loadReportCredits(req.query);
+    const { credits, institutionColleges } = await loadReportCredits(req.query);
     const yearBreakdown = summarizeByAcademicYear(credits);
     const collegeBreakdown = summarizeByCollege(credits);
     const departmentBreakdown = summarizeByDepartment(credits);
     const details = negativeAndAppealDetails(credits);
+    const academicYears = selectedYears(req.query.academicYear);
     if (req.query.view === 'ranking') {
-      const ranking = rankCredits(credits, req.query.sortBy, req.query.order);
+      const ranking = await buildRanking(req.query, credits, institutionColleges);
       return res.json({
         success: true,
         count: ranking.length,
         view: 'ranking',
-        academicYear: req.query.academicYear || 'all',
+        academicYear: academicYears ? academicYears.join(',') : 'all',
+        academicYears: academicYears || [],
+        rankingSummary: rankingSummary(ranking),
         yearBreakdown,
         collegeBreakdown,
         departmentBreakdown,
@@ -264,7 +385,8 @@ async function getReportData(req, res, next) {
       success: true,
       count: credits.length,
       view: 'transactions',
-      academicYear: req.query.academicYear || 'all',
+      academicYear: academicYears ? academicYears.join(',') : 'all',
+      academicYears: academicYears || [],
       yearBreakdown,
       collegeBreakdown,
       departmentBreakdown,
@@ -304,6 +426,10 @@ const REPORT_QUERY_KEYS = [
   'view',
   'sortBy',
   'order',
+  'includeZero',
+  'minActivities',
+  'top',
+  'sections',
 ];
 
 function shareSecret() {
@@ -398,17 +524,18 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
       status,
       appealStatus,
       view = 'transactions',
-      sortBy = 'total',
-      order = 'desc',
     } = query;
-    const { credits, institutionName } = await loadReportCredits(query);
+    const sections = exportSections(query.sections);
+    const { credits, institutionName, institutionColleges } = await loadReportCredits(query);
+    const years = selectedYears(academicYear);
+    const yearLabel = years ? years.map(yearLabelOf).join(', ') : 'All Academic Years';
     const yearBreakdown = summarizeByAcademicYear(credits);
     const collegeBreakdown = summarizeByCollege(credits);
     const departmentBreakdown = summarizeByDepartment(credits);
     const details = negativeAndAppealDetails(credits);
     const data =
       view === 'ranking'
-        ? rankCredits(credits, sortBy, order)
+        ? await buildRanking(query, credits, institutionColleges)
         : credits.map((credit) => ({
             ...credit,
             effectivePoints: impactOf(credit).points,
@@ -436,21 +563,35 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
         status && status !== 'all' ? `Status: ${status}` : '',
         appealStatus && appealStatus !== 'all' ? `Appeal: ${appealStatus}` : '',
         startDate || endDate ? `Dates: ${startDate || 'earliest'} to ${endDate || 'latest'}` : '',
+        view === 'ranking' && query.top ? `Top ${query.top} ranks` : '',
+        view === 'ranking' && query.minActivities ? `At least ${query.minActivities} scoring activities` : '',
+        view === 'ranking' && query.includeZero === 'true' ? 'Includes faculty with no credits' : '',
       ]
         .filter(Boolean)
         .join(' | ') ||
       'All credit types and statuses; effective points reflect appeal decisions and exclude deleted records';
     const metadata = {
       level: level || 'overall',
-      title: `${(level || 'Overall').toUpperCase()} Credit Report - ${academicYear && academicYear !== 'all' ? academicYear : 'All Academic Years'}`,
+      title: `${(level || 'Overall').toUpperCase()} ${view === 'ranking' ? 'Faculty Ranking' : 'Credit Report'} - ${yearLabel}`,
       scope,
       filterDescription,
-      academicYear: academicYear && academicYear !== 'all' ? academicYear : 'All Academic Years',
+      sections,
+      academicYear: yearLabel,
+      ...(view === 'ranking' ? { rankingSummary: rankingSummary(data) } : {}),
       yearBreakdown,
       collegeBreakdown,
       departmentBreakdown,
       ...details,
-      ...(view === 'ranking' ? { rankingCredits: credits } : {}),
+      ...(view === 'ranking'
+        ? {
+            rankingCredits: (() => {
+              const ranked = new Set(data.map((row) => String(row.faculty)));
+              return credits.filter((credit) =>
+                ranked.has(String(credit.faculty || credit.facultySnapshot?.facultyID || 'unknown')),
+              );
+            })(),
+          }
+        : {}),
       date: new Date().toLocaleString(),
       generatedBy: generatedBy || 'Administrative System',
     };
@@ -511,7 +652,12 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
     }
 
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="FCS_Report_${level || 'Global'}_${Date.now()}.${ext}"`);
+    const fileYears = years ? years.map(yearLabelOf).join('_') : 'All_Years';
+    const fileKind = view === 'ranking' ? 'Ranking' : 'Report';
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="FCS_${fileKind}_${level || 'overall'}_${fileYears}_${Date.now()}.${ext}"`,
+    );
     if (verification) {
       res.setHeader('X-FCS-Document-ID', verification.documentId);
       res.setHeader('X-FCS-Content-SHA256', verification.contentHash);

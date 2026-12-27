@@ -14,6 +14,8 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
   const wb = new ExcelJS.Workbook();
   wb.creator = 'EGSPGOI Faculty Credit System';
   wb.created = new Date(verification.issuedAt);
+  const sections = metadata.sections || new Set(['breakdowns', 'records', 'negatives', 'appeals', 'audit']);
+  const ranking = metadata.rankingSummary;
 
   // 1. Summary Sheet
   const summaryData = [
@@ -32,6 +34,24 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
     ['Effective Negative Points', metadata.appealSummary?.effectiveDeduction || 0],
     ['Appeal Events', metadata.appealSummary?.events || 0],
     ['Accepted Appeal Decisions', metadata.appealSummary?.accepted || 0],
+    ...(ranking
+      ? [
+          [],
+          ['Ranked Faculty', ranking.faculty],
+          ['Faculty With A Score', ranking.withScore],
+          ['Faculty Without Scoring Credits', ranking.withoutCredits],
+          ['Average Net Score', ranking.average],
+          ['Highest Net Score', ranking.highest],
+          ['Lowest Net Score', ranking.lowest],
+          ['Positive Points Awaiting Approval', ranking.pendingPositive],
+          ['Deductions Under Appeal', ranking.pendingAppeals],
+          [
+            'Ranking Rule',
+            'Net score = approved positive points − effective deductions. Ties share a rank; within a tie: higher net, fewer deductions, then name.',
+          ],
+        ]
+      : []),
+    ['Included Sheets', ['Summary', ...sections].join(', ')],
     [],
     ['Note', 'This report is computer generated from the Faculty Credit System.'],
     [
@@ -44,7 +64,7 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
   summaryWs.columns = [{ width: 28 }, { width: 60 }];
   summaryWs.getCell('A1').font = { bold: true };
 
-  if (metadata.yearBreakdown?.length) {
+  if (sections.has('breakdowns') && metadata.yearBreakdown?.length) {
     const yearsWs = wb.addWorksheet('Academic Years');
     yearsWs.columns = [
       { header: 'Academic Year', key: 'academicYear', width: 24 },
@@ -67,7 +87,7 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
     yearsWs.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF001B70' } };
     yearsWs.views = [{ state: 'frozen', ySplit: 1 }];
   }
-  if (metadata.collegeBreakdown?.length) {
+  if (sections.has('breakdowns') && metadata.collegeBreakdown?.length) {
     const collegesWs = wb.addWorksheet('Colleges');
     collegesWs.columns = [
       { header: 'College', key: 'college', width: 46 },
@@ -82,7 +102,7 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
     collegesWs.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF001B70' } };
     collegesWs.views = [{ state: 'frozen', ySplit: 1 }];
   }
-  if (metadata.departmentBreakdown?.length) {
+  if (sections.has('breakdowns') && metadata.departmentBreakdown?.length) {
     const departmentsWs = wb.addWorksheet('Departments');
     departmentsWs.columns = [
       { header: 'College', key: 'college', width: 40 },
@@ -100,46 +120,73 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
   }
 
   // 2. Data Sheet
-  let details;
-  const rankingAudit =
-    view === 'ranking'
-      ? buildFacultyRankingAudit(
-          metadata.rankingCredits || [],
-          new Map(
-            data.map((row) => [
-              String(row.faculty),
-              {
-                facultyID: row.facultyID,
-                name: row.name,
-                college: row.college,
-                department: row.department,
-              },
-            ]),
-          ),
-        )
-      : null;
+  const headerStyle = (ws) => {
+    ws.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    ws.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF001B70' } };
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+  };
   if (view === 'ranking') {
-    details = data.map((item) => {
+    const rankingAudit = buildFacultyRankingAudit(
+      metadata.rankingCredits || [],
+      new Map(
+        data.map((row) => [
+          String(row.faculty),
+          { facultyID: row.facultyID, name: row.name, college: row.college, department: row.department },
+        ]),
+      ),
+    );
+    const rankingWs = wb.addWorksheet('Ranking');
+    // Fixed column letters: the formulas below refer to them.
+    rankingWs.columns = [
+      { header: 'Rank', key: 'rank', width: 8 }, // A
+      { header: 'Faculty ID', key: 'facultyID', width: 22 }, // B
+      { header: 'Name', key: 'name', width: 30 }, // C
+      { header: 'College', key: 'college', width: 40 }, // D
+      { header: 'Department', key: 'department', width: 30 }, // E
+      { header: 'Approved Positive Points', key: 'positive', width: 24 }, // F
+      { header: 'Effective Deductions', key: 'negative', width: 22 }, // G
+      { header: 'Net Score', key: 'total', width: 14 }, // H
+      { header: 'Scoring Activities', key: 'count', width: 20 }, // I
+      { header: 'Total Records', key: 'records', width: 16 }, // J
+      { header: 'Positive Points Awaiting Approval', key: 'pendingPositive', width: 32 }, // K
+      { header: 'Deductions Under Appeal', key: 'pendingAppeals', width: 24 }, // L
+      { header: 'Accepted Appeals', key: 'acceptedAppeals', width: 18 }, // M
+      { header: 'Recorded Deduction', key: 'recordedDeduction', width: 20 }, // N
+      { header: 'Deduction Adjustment', key: 'deductionAdjustment', width: 22 }, // O
+      { header: 'Appeal Events', key: 'appealEvents', width: 16 }, // P
+      { header: 'Last Decision At', key: 'lastDecisionAt', width: 26 }, // Q
+      { header: 'Faculty Key', key: 'faculty', width: 28 }, // R (hidden)
+    ];
+    headerStyle(rankingWs);
+    const withAudit = sections.has('audit');
+    const lastDetailRow = withAudit ? addFacultyRankingAuditSheets(wb, rankingAudit) : 0;
+    data.forEach((item) => {
       const summary = rankingAudit.byFaculty.get(String(item.faculty)) || {};
-      return {
-        'Faculty ID': item.facultyID || 'N/A',
-        Name: item.name || 'N/A',
-        Department: item.department || 'N/A',
-        'Positive Credits': item.positive || 0,
-        'Negative Credits': item.negative || 0,
-        'Total Net Credits': item.total || 0,
-        'Activity Count': item.count || 0,
-        College: item.college || 'N/A',
-        'Faculty Key': item.faculty,
-        'Recorded Deduction': summary.recordedDeduction || 0,
-        'Accepted Appeals': summary.acceptedAppeals || 0,
-        'Deduction Adjustment': (summary.recordedDeduction || 0) - (item.negative || 0),
-        'Appeal Events': summary.appealEvents || 0,
-        'Last Decision At': summary.lastDecisionAt || '',
-      };
+      const recordedDeduction = summary.recordedDeduction || 0;
+      const row = rankingWs.addRow({
+        ...item,
+        recordedDeduction,
+        deductionAdjustment: recordedDeduction - (item.negative || 0),
+        appealEvents: summary.appealEvents || 0,
+        lastDecisionAt: summary.lastDecisionAt || '',
+      });
+      const n = row.number;
+      row.getCell('H').value = { formula: `F${n}-G${n}`, result: item.total || 0 };
+      row.getCell('O').value = { formula: `N${n}-G${n}`, result: recordedDeduction - (item.negative || 0) };
+      if (withAudit) {
+        const key = `R${n}`;
+        row.getCell('F').value = {
+          formula: `SUMIFS('Credit Calculations'!$K$2:$K$${lastDetailRow},'Credit Calculations'!$A$2:$A$${lastDetailRow},${key},'Credit Calculations'!$H$2:$H$${lastDetailRow},"positive")`,
+          result: item.positive || 0,
+        };
+        row.getCell('G').value = { formula: rankingFormula(key, 'M', lastDetailRow), result: item.negative || 0 };
+        row.getCell('N').value = { formula: rankingFormula(key, 'L', lastDetailRow), result: recordedDeduction };
+      }
     });
-  } else {
-    details = data.map((item) => ({
+    rankingWs.getColumn('R').hidden = true;
+    rankingWs.autoFilter = { from: 'A1', to: 'Q1' };
+  } else if (sections.has('records')) {
+    const details = data.map((item) => ({
       'Credit ID': item._id || 'N/A',
       'Faculty ID': item.facultySnapshot?.facultyID || 'N/A',
       'Faculty Name': item.facultySnapshot?.name || 'N/A',
@@ -161,43 +208,24 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
       'Deleted At': item.deletedAt ? new Date(item.deletedAt).toLocaleString() : '',
       'Last Updated': item.updatedAt ? new Date(item.updatedAt).toLocaleString() : '',
     }));
-  }
-  const detailsWs = wb.addWorksheet(view === 'ranking' ? 'Ranking' : 'Details');
-  if (details.length) {
-    detailsWs.columns = Object.keys(details[0]).map((header) => ({ header, key: header, width: 24 }));
-    details.forEach((row) => detailsWs.addRow(row));
-    detailsWs.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
-    detailsWs.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF001B70' } };
-    detailsWs.views = [{ state: 'frozen', ySplit: 1 }];
-    if (rankingAudit) {
-      const lastDetailRow = addFacultyRankingAuditSheets(wb, rankingAudit);
-      data.forEach((item, index) => {
-        const row = detailsWs.getRow(index + 2);
-        const number = row.number;
-        const key = `I${number}`;
-        const summary = rankingAudit.byFaculty.get(String(item.faculty)) || {};
-        row.getCell('D').value = {
-          formula: `SUMIFS('Credit Calculations'!$K$2:$K$${lastDetailRow},'Credit Calculations'!$A$2:$A$${lastDetailRow},${key},'Credit Calculations'!$H$2:$H$${lastDetailRow},"positive")`,
-          result: item.positive || 0,
-        };
-        row.getCell('E').value = { formula: rankingFormula(key, 'M', lastDetailRow), result: item.negative || 0 };
-        row.getCell('F').value = { formula: `D${number}-E${number}`, result: item.total || 0 };
-        row.getCell('J').value = {
-          formula: rankingFormula(key, 'L', lastDetailRow),
-          result: summary.recordedDeduction || 0,
-        };
-        row.getCell('L').value = {
-          formula: `J${number}-E${number}`,
-          result: (summary.recordedDeduction || 0) - (item.negative || 0),
-        };
-      });
-      detailsWs.getColumn('I').hidden = true;
-      detailsWs.autoFilter = { from: 'A1', to: 'N1' };
+    const detailsWs = wb.addWorksheet('Details');
+    if (details.length) {
+      detailsWs.columns = Object.keys(details[0]).map((header) => ({ header, key: header, width: 24 }));
+      details.forEach((row) => detailsWs.addRow(row));
+      headerStyle(detailsWs);
+      detailsWs.autoFilter = { from: 'A1', to: detailsWs.getRow(1).getCell(detailsWs.columnCount).address };
+    } else {
+      detailsWs.addRow(['No records matched the selected report filters.']);
     }
-  } else {
-    detailsWs.addRow(['No records matched the selected report filters.']);
   }
 
+  if (sections.has('negatives')) addNegativeCreditsSheet(wb, metadata);
+  if (sections.has('appeals')) addAppealSheets(wb, metadata);
+  await addExcelVerificationSheet(wb, verification);
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
+
+function addNegativeCreditsSheet(wb, metadata) {
   const negativeWs = wb.addWorksheet('Negative Credits');
   negativeWs.columns = [
     { header: 'Credit ID', key: 'creditId', width: 28 },
@@ -252,7 +280,9 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
   negativeWs.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF001B70' } };
   negativeWs.views = [{ state: 'frozen', ySplit: 1 }];
   negativeWs.autoFilter = { from: 'A1', to: 'V1' };
+}
 
+function addAppealSheets(wb, metadata) {
   const appealColumns = [
     { header: 'Credit ID', key: 'creditId', width: 28 },
     { header: 'Faculty ID', key: 'facultyId', width: 26 },
@@ -289,8 +319,6 @@ async function createExcelReport(data, metadata, view = 'transactions', verifica
     ws.views = [{ state: 'frozen', ySplit: 1 }];
     ws.autoFilter = { from: 'A1', to: 'V1' };
   }
-  await addExcelVerificationSheet(wb, verification);
-  return Buffer.from(await wb.xlsx.writeBuffer());
 }
 
 /**
@@ -373,11 +401,11 @@ function createPdfReport(data, metadata, view = 'transactions', verification) {
       };
 
       if (view === 'ranking') {
-        const avgCredit = data.length ? (data.reduce((s, i) => s + i.total, 0) / data.length).toFixed(1) : 0;
-        drawStat('Total Faculty', data.length, 70, analyticsY + 15);
-        drawStat('Avg Net Credit', avgCredit, 190, analyticsY + 15);
-        drawStat('Top Score', Math.max(...data.map((i) => i.total), 0), 330, analyticsY + 15);
-        drawStat('Low Score', Math.min(...data.map((i) => i.total), 0), 450, analyticsY + 15);
+        const summary = metadata.rankingSummary || {};
+        drawStat('Ranked Faculty', summary.faculty ?? data.length, 70, analyticsY + 15);
+        drawStat('Avg Net Score', summary.average ?? 0, 190, analyticsY + 15);
+        drawStat('Highest', summary.highest ?? 0, 330, analyticsY + 15);
+        drawStat('Lowest', summary.lowest ?? 0, 450, analyticsY + 15);
       } else {
         const totalPoints = data
           .filter((item) => item.status !== 'deleted')
@@ -389,7 +417,19 @@ function createPdfReport(data, metadata, view = 'transactions', verification) {
       }
 
       doc.y = analyticsY + 85;
-      if (metadata.appealSummary) {
+      const sections = metadata.sections || new Set(['breakdowns', 'records', 'negatives', 'appeals', 'audit']);
+      const showBreakdowns = sections.has('breakdowns');
+      if (view === 'ranking') {
+        doc
+          .fontSize(8)
+          .font('Helvetica')
+          .fillColor('#4a5568')
+          .text(
+            'Net score = approved positive points minus effective deductions. Ties share a rank. Pending positive points are not counted until approved.',
+          );
+        doc.moveDown(1);
+      }
+      if (metadata.appealSummary && sections.has('negatives')) {
         doc.fontSize(9).font('Helvetica-Bold').fillColor('#001b70').text('Negative credits and appeals');
         doc
           .fontSize(8)
@@ -400,7 +440,7 @@ function createPdfReport(data, metadata, view = 'transactions', verification) {
           );
         doc.moveDown(1);
       }
-      if (metadata.yearBreakdown?.length) {
+      if (showBreakdowns && metadata.yearBreakdown?.length) {
         doc.fontSize(10).font('Helvetica-Bold').fillColor('#001b70').text('Academic year summary');
         doc.moveDown(0.4);
         for (const year of metadata.yearBreakdown) {
@@ -419,7 +459,7 @@ function createPdfReport(data, metadata, view = 'transactions', verification) {
         }
         doc.moveDown(1);
       }
-      if (metadata.collegeBreakdown?.length) {
+      if (showBreakdowns && metadata.collegeBreakdown?.length) {
         if (doc.y > 690) {
           doc.addPage();
           drawHeader();
@@ -443,7 +483,7 @@ function createPdfReport(data, metadata, view = 'transactions', verification) {
         }
         doc.moveDown(1);
       }
-      if (metadata.departmentBreakdown?.length) {
+      if (showBreakdowns && metadata.departmentBreakdown?.length) {
         if (doc.y > 690) {
           doc.addPage();
           drawHeader();
@@ -469,11 +509,16 @@ function createPdfReport(data, metadata, view = 'transactions', verification) {
       }
 
       // --- Table Construction ---
+      if (view !== 'ranking' && !sections.has('records')) {
+        addPdfVerification(doc, verification);
+        doc.end();
+        return;
+      }
       let colWidths, colPos, headers;
       if (view === 'ranking') {
-        colWidths = { name: 180, dept: 125, pos: 60, neg: 60, total: 70 };
-        colPos = { name: 50, dept: 230, pos: 355, neg: 415, total: 475 };
-        headers = ['FACULTY NAME & ID', 'DEPARTMENT', 'POS (+)', 'NEG (-)', 'NET TOTAL'];
+        colWidths = { rank: 30, name: 150, dept: 135, pos: 55, neg: 55, total: 70 };
+        colPos = { rank: 50, name: 80, dept: 230, pos: 365, neg: 420, total: 475 };
+        headers = ['RANK', 'FACULTY NAME & ID', 'COLLEGE / DEPARTMENT', 'POS (+)', 'DED (-)', 'NET SCORE'];
       } else {
         colWidths = { date: 65, faculty: 110, activity: 220, type: 60, points: 40 };
         colPos = { date: 50, faculty: 115, activity: 225, type: 445, points: 505 };
@@ -484,11 +529,12 @@ function createPdfReport(data, metadata, view = 'transactions', verification) {
         doc.rect(50, y, 495, 25).fill('#001b70');
         doc.fillColor('#ffffff').fontSize(8).font('Helvetica-Bold');
         if (view === 'ranking') {
-          doc.text(headers[0], colPos.name + 5, y + 9);
-          doc.text(headers[1], colPos.dept + 5, y + 9);
-          doc.text(headers[2], colPos.pos, y + 9, { width: colWidths.pos, align: 'center' });
-          doc.text(headers[3], colPos.neg, y + 9, { width: colWidths.neg, align: 'center' });
-          doc.text(headers[4], colPos.total, y + 9, { width: colWidths.total, align: 'center' });
+          doc.text(headers[0], colPos.rank, y + 9, { width: colWidths.rank, align: 'center' });
+          doc.text(headers[1], colPos.name + 5, y + 9);
+          doc.text(headers[2], colPos.dept + 5, y + 9);
+          doc.text(headers[3], colPos.pos, y + 9, { width: colWidths.pos, align: 'center' });
+          doc.text(headers[4], colPos.neg, y + 9, { width: colWidths.neg, align: 'center' });
+          doc.text(headers[5], colPos.total, y + 9, { width: colWidths.total, align: 'center' });
         } else {
           doc.text(headers[0], colPos.date + 5, y + 9);
           doc.text(headers[1], colPos.faculty + 5, y + 9);
@@ -507,12 +553,14 @@ function createPdfReport(data, metadata, view = 'transactions', verification) {
 
         if (view === 'ranking') {
           text1 = `${item.name}\nID: ${item.facultyID}`;
-          text2 = item.department;
+          text2 = `${item.college || 'N/A'}\n${item.department || 'N/A'}`;
+          text3 = String(item.rank ?? index + 1);
           val1 = String(item.positive || 0);
           val2 = String(item.negative || 0);
           totalVal = String(item.total || 0);
           const h1 = doc.heightOfString(text1, { width: colWidths.name - 10 });
-          rowHeight = Math.max(35, h1 + 15);
+          const h2 = doc.heightOfString(text2, { width: colWidths.dept - 10 });
+          rowHeight = Math.max(35, h1 + 15, h2 + 15);
         } else {
           text1 = new Date(item.createdAt).toLocaleDateString();
           text2 = `${item.facultySnapshot?.name || 'N/A'}\nID: ${item.facultySnapshot?.facultyID || 'N/A'}\n${item.facultySnapshot?.college || ''}`;
@@ -535,7 +583,8 @@ function createPdfReport(data, metadata, view = 'transactions', verification) {
 
         doc.fillColor('#2d3748').font('Helvetica').fontSize(8.5);
         if (view === 'ranking') {
-          doc.text(text1, colPos.name + 5, rowY + 12, { width: colWidths.name - 10 });
+          doc.font('Helvetica-Bold').text(text3, colPos.rank, rowY + 12, { width: colWidths.rank, align: 'center' });
+          doc.font('Helvetica').text(text1, colPos.name + 5, rowY + 12, { width: colWidths.name - 10 });
           doc.text(text2, colPos.dept + 5, rowY + 12, { width: colWidths.dept - 10 });
           doc.fillColor('#059669').text(val1, colPos.pos, rowY + 12, { width: colWidths.pos, align: 'center' });
           doc.fillColor('#dc2626').text(val2, colPos.neg, rowY + 12, { width: colWidths.neg, align: 'center' });
@@ -596,20 +645,23 @@ function createHtmlReport(data, metadata, links, view = 'transactions') {
   const isRanking = view === 'ranking';
 
   const headers = isRanking
-    ? `<tr><th>Faculty</th><th>Department</th><th>Pos (+)</th><th>Neg (-)</th><th>Net Total</th><th>Activities</th></tr>`
+    ? `<tr><th>Rank</th><th>Faculty</th><th>College / Department</th><th>Approved (+)</th><th>Deductions (-)</th><th>Net Score</th><th>Scoring Activities</th><th>Awaiting Approval</th><th>Under Appeal</th></tr>`
     : `<tr><th>Date</th><th>Academic Year</th><th>Faculty</th><th>College / Department</th><th>Activity</th><th>Type</th><th>Recorded Pts</th><th>Effective Pts</th><th>Status</th></tr>`;
 
-  const rows = data
+  const rows = (isRanking || !metadata.sections || metadata.sections.has('records') ? data : [])
     .map((item) => {
       if (isRanking) {
         return `
         <tr>
+          <td><strong>${escapeHtml(item.rank)}</strong></td>
           <td>${escapeHtml(item.name)}<br><small>${escapeHtml(item.facultyID)}</small></td>
-          <td>${escapeHtml(item.department)}</td>
+          <td>${escapeHtml(item.college)}<br><small>${escapeHtml(item.department)}</small></td>
           <td style="color: #38a169;">+${escapeHtml(item.positive)}</td>
           <td style="color: #e53e3e;">-${escapeHtml(item.negative)}</td>
           <td><strong>${escapeHtml(item.total)}</strong></td>
           <td>${escapeHtml(item.count)}</td>
+          <td>${escapeHtml(item.pendingPositive || 0)}</td>
+          <td>${escapeHtml(item.pendingAppeals || 0)}</td>
         </tr>
       `;
       }
@@ -629,31 +681,33 @@ function createHtmlReport(data, metadata, links, view = 'transactions') {
     })
     .join('');
 
-  const yearRows = (metadata.yearBreakdown || [])
+  const sections = metadata.sections || new Set(['breakdowns', 'records', 'negatives', 'appeals', 'audit']);
+  const showBreakdowns = sections.has('breakdowns');
+  const yearRows = (showBreakdowns ? metadata.yearBreakdown || [] : [])
     .map(
       (year) =>
         `<tr><td>${escapeHtml(year.academicYear)}</td><td>${escapeHtml(year.count)}</td><td>${escapeHtml(year.positive)}</td><td>${escapeHtml(year.negative)}</td><td>${escapeHtml(year.net)}</td></tr>`,
     )
     .join('');
-  const collegeRows = (metadata.collegeBreakdown || [])
+  const collegeRows = (showBreakdowns ? metadata.collegeBreakdown || [] : [])
     .map(
       (college) =>
         `<tr><td>${escapeHtml(college.college)}</td><td>${escapeHtml(college.count)}</td><td>${escapeHtml(college.positive)}</td><td>${escapeHtml(college.negative)}</td><td>${escapeHtml(college.net)}</td></tr>`,
     )
     .join('');
-  const departmentRows = (metadata.departmentBreakdown || [])
+  const departmentRows = (showBreakdowns ? metadata.departmentBreakdown || [] : [])
     .map(
       (department) =>
         `<tr><td>${escapeHtml(department.college)}</td><td>${escapeHtml(department.department)}</td><td>${escapeHtml(department.count)}</td><td>${escapeHtml(department.positive)}</td><td>${escapeHtml(department.negative)}</td><td>${escapeHtml(department.net)}</td></tr>`,
     )
     .join('');
-  const negativeRows = (metadata.negativeCredits || [])
+  const negativeRows = (sections.has('negatives') ? metadata.negativeCredits || [] : [])
     .map(
       (item) =>
         `<tr><td>${escapeHtml(item.facultySnapshot?.name || 'N/A')}</td><td>${escapeHtml(item.facultySnapshot?.college || 'N/A')}</td><td>${escapeHtml(item.academicYear || '')}</td><td>${escapeHtml(item.title || '')}</td><td>${escapeHtml(item.originalDeduction)}</td><td>${escapeHtml(item.effectiveDeduction)}</td><td>${escapeHtml(item.appeal?.status || 'None')}</td><td>${escapeHtml(item.appeal?.reason || '')}</td><td>${escapeHtml(item.appeal?.notes || '')}</td><td>${escapeHtml(item.createdAt || '')}</td></tr>`,
     )
     .join('');
-  const appealRows = (metadata.appealHistory || [])
+  const appealRows = (sections.has('appeals') ? metadata.appealHistory || [] : [])
     .map(
       (item) =>
         `<tr><td>${escapeHtml(item.facultyName)}</td><td>${escapeHtml(item.academicYear)}</td><td>${escapeHtml(item.creditTitle)}</td><td>${escapeHtml(item.source)} #${escapeHtml(item.sequence)}</td><td>${escapeHtml(item.status)}</td><td>${escapeHtml(item.reason)}</td><td>${escapeHtml(item.decisionNotes)}</td><td>${escapeHtml(item.filedAt)}</td><td>${escapeHtml(item.decidedAt)}</td></tr>`,

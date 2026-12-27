@@ -45,7 +45,13 @@ app.use(
     contentSecurityPolicy: false, // Disable CSP so Swagger UI CDNs can load on Vercel
   }),
 );
-app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
+app.use(
+  cors({
+    origin: process.env.CORS_ORIGIN || '*',
+    // Downloads read their filename and verification IDs from these headers.
+    exposedHeaders: ['Content-Disposition', 'X-FCS-Document-ID', 'X-FCS-Content-SHA256'],
+  }),
+);
 // app.use(mongoSanitize());
 
 // Logging
