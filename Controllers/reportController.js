@@ -4,6 +4,7 @@ const { getSettings } = require('../domain/applicationSettings');
 const { createExcelReport, createPdfReport, createHtmlReport } = require('../utils/reportUtils');
 const { createShortLink } = require('../utils/urlHelper');
 const { createExportVerification } = require('../utils/exportVerification');
+const { creditImpact } = require('../domain/creditAccounting');
 
 const RANKING_FIELDS = new Set(['total', 'positive', 'negative', 'count']);
 const yearKey = (value) =>
@@ -52,6 +53,17 @@ async function loadReportCredits(query) {
   if (college) credits = credits.filter((credit) => credit.facultySnapshot?.college === college);
   if (department) credits = credits.filter((credit) => credit.facultySnapshot?.department === department);
   if (facultyId) credits = credits.filter((credit) => String(credit.faculty) === facultyId);
+  if (query.appealStatus && query.appealStatus !== 'all') {
+    const selected = String(query.appealStatus).toLowerCase();
+    if (!['any', 'none', 'pending', 'accepted', 'rejected', 'withdrawn'].includes(selected))
+      throw Object.assign(new Error('Select a valid appeal status.'), { status: 400 });
+    credits = credits.filter((credit) => {
+      const hasAppeal = Boolean(credit.appeal || credit.appealHistory?.length);
+      if (selected === 'any') return hasAppeal;
+      if (selected === 'none') return !hasAppeal;
+      return String(credit.appeal?.status || '').toLowerCase() === selected;
+    });
+  }
   if (query.academicYear && query.academicYear !== 'all')
     credits = credits.filter((credit) => yearKey(credit.academicYear) === yearKey(query.academicYear));
 
@@ -70,6 +82,13 @@ async function loadReportCredits(query) {
 }
 
 const countsTowardTotals = (credit) => credit.status !== 'deleted';
+function impactOf(credit) {
+  try {
+    return creditImpact(credit);
+  } catch {
+    return { points: 0, reason: 'invalid_points' };
+  }
+}
 
 function addToBreakdown(row, credit) {
   row.count += 1;
@@ -77,7 +96,7 @@ function addToBreakdown(row, credit) {
     row.deleted += 1;
     return;
   }
-  const points = Number(credit.points) || 0;
+  const points = impactOf(credit).points;
   row.net += points;
   if (credit.type === 'positive') row.positive += Math.abs(points);
   if (credit.type === 'negative') row.negative += Math.abs(points);
@@ -100,7 +119,7 @@ function rankCredits(credits, sortBy = 'total', order = 'desc') {
         count: 0,
       });
     const row = facultyMap.get(key);
-    const points = Number(credit.points) || 0;
+    const points = impactOf(credit).points;
     if (credit.type === 'positive') row.positive += Math.abs(points);
     if (credit.type === 'negative') row.negative += Math.abs(points);
     row.total += points;
@@ -148,6 +167,72 @@ function summarizeByDepartment(credits) {
   );
 }
 
+function negativeAndAppealDetails(credits) {
+  const negativeCredits = credits
+    .filter((credit) => credit.type === 'negative')
+    .map((credit) => {
+      const impact = impactOf(credit);
+      return {
+        ...credit,
+        originalDeduction: Math.abs(Number(credit.points) || 0),
+        effectiveDeduction: Math.abs(Math.min(impact.points, 0)),
+        effectivePoints: impact.points,
+        impactReason: impact.reason,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.originalDeduction - a.originalDeduction || String(b.createdAt || '').localeCompare(String(a.createdAt || '')),
+    );
+
+  const appealHistory = negativeCredits
+    .flatMap((credit) => {
+      const previous = Array.isArray(credit.appealHistory) ? credit.appealHistory : [];
+      const entries = [
+        ...previous.map((appeal, index) => ({ appeal, source: 'Previous', sequence: index + 1 })),
+        ...(credit.appeal ? [{ appeal: credit.appeal, source: 'Current', sequence: previous.length + 1 }] : []),
+      ];
+      return entries.map(({ appeal, source, sequence }) => ({
+        creditId: credit._id,
+        facultyId: credit.facultySnapshot?.facultyID || credit.faculty || '',
+        facultyName: credit.facultySnapshot?.name || '',
+        college: credit.facultySnapshot?.college || '',
+        department: credit.facultySnapshot?.department || '',
+        academicYear: credit.academicYear || '',
+        creditTitle: credit.title || '',
+        originalDeduction: credit.originalDeduction,
+        effectiveDeduction: credit.effectiveDeduction,
+        creditStatus: credit.status || '',
+        source,
+        sequence,
+        status: appeal.status || 'unknown',
+        reason: appeal.reason || '',
+        decisionNotes: appeal.notes || '',
+        filedAt: appeal.createdAt || '',
+        decidedAt: appeal.updatedAt || appeal.decidedAt || '',
+        reviewedBy: appeal.reviewedBy || '',
+        withdrawnAt: appeal.withdrawnAt || '',
+        supersededAt: appeal.supersededAt || '',
+        action: appeal.action || '',
+        proofUrl: appeal.proofUrl || '',
+      }));
+    })
+    .sort((a, b) => String(b.filedAt).localeCompare(String(a.filedAt)) || b.sequence - a.sequence);
+
+  const appealSummary = {
+    negativeRecords: negativeCredits.length,
+    recordedDeduction: negativeCredits.reduce((sum, credit) => sum + credit.originalDeduction, 0),
+    effectiveDeduction: negativeCredits.reduce((sum, credit) => sum + credit.effectiveDeduction, 0),
+    appealedCredits: negativeCredits.filter((credit) => credit.appeal || credit.appealHistory?.length).length,
+    events: appealHistory.length,
+    accepted: appealHistory.filter((event) => event.status === 'accepted').length,
+    rejected: appealHistory.filter((event) => event.status === 'rejected').length,
+    pending: appealHistory.filter((event) => event.source === 'Current' && event.status === 'pending').length,
+    withdrawn: appealHistory.filter((event) => event.status === 'withdrawn').length,
+  };
+  return { negativeCredits, appealHistory, appealSummary };
+}
+
 /**
  * Get Report Data (JSON)
  * Used to populate frontend tables with filters
@@ -158,6 +243,7 @@ async function getReportData(req, res, next) {
     const yearBreakdown = summarizeByAcademicYear(credits);
     const collegeBreakdown = summarizeByCollege(credits);
     const departmentBreakdown = summarizeByDepartment(credits);
+    const details = negativeAndAppealDetails(credits);
     if (req.query.view === 'ranking') {
       const ranking = rankCredits(credits, req.query.sortBy, req.query.order);
       return res.json({
@@ -168,6 +254,7 @@ async function getReportData(req, res, next) {
         yearBreakdown,
         collegeBreakdown,
         departmentBreakdown,
+        ...details,
         data: ranking,
       });
     }
@@ -181,7 +268,12 @@ async function getReportData(req, res, next) {
       yearBreakdown,
       collegeBreakdown,
       departmentBreakdown,
-      data: credits,
+      ...details,
+      data: credits.map((credit) => ({
+        ...credit,
+        effectivePoints: impactOf(credit).points,
+        impactReason: impactOf(credit).reason,
+      })),
     });
   } catch (err) {
     next(err);
@@ -208,6 +300,7 @@ const REPORT_QUERY_KEYS = [
   'endDate',
   'type',
   'status',
+  'appealStatus',
   'view',
   'sortBy',
   'order',
@@ -303,6 +396,7 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
       endDate,
       type,
       status,
+      appealStatus,
       view = 'transactions',
       sortBy = 'total',
       order = 'desc',
@@ -311,7 +405,15 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
     const yearBreakdown = summarizeByAcademicYear(credits);
     const collegeBreakdown = summarizeByCollege(credits);
     const departmentBreakdown = summarizeByDepartment(credits);
-    const data = view === 'ranking' ? rankCredits(credits, sortBy, order) : credits;
+    const details = negativeAndAppealDetails(credits);
+    const data =
+      view === 'ranking'
+        ? rankCredits(credits, sortBy, order)
+        : credits.map((credit) => ({
+            ...credit,
+            effectivePoints: impactOf(credit).points,
+            impactReason: impactOf(credit).reason,
+          }));
 
     if (data.length === 0) {
       return res.status(404).json({ success: false, message: 'No data to report' });
@@ -332,10 +434,12 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
       [
         type && type !== 'all' ? `Type: ${type}` : '',
         status && status !== 'all' ? `Status: ${status}` : '',
+        appealStatus && appealStatus !== 'all' ? `Appeal: ${appealStatus}` : '',
         startDate || endDate ? `Dates: ${startDate || 'earliest'} to ${endDate || 'latest'}` : '',
       ]
         .filter(Boolean)
-        .join(' | ') || 'All credit types and statuses (deleted records are listed but excluded from points)';
+        .join(' | ') ||
+      'All credit types and statuses; effective points reflect appeal decisions and exclude deleted records';
     const metadata = {
       level: level || 'overall',
       title: `${(level || 'Overall').toUpperCase()} Credit Report - ${academicYear && academicYear !== 'all' ? academicYear : 'All Academic Years'}`,
@@ -345,6 +449,7 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
       yearBreakdown,
       collegeBreakdown,
       departmentBreakdown,
+      ...details,
       date: new Date().toLocaleString(),
       generatedBy: generatedBy || 'Administrative System',
     };
@@ -362,10 +467,10 @@ async function sendReport(req, res, query, generatedBy, buttonPass) {
             deletedRecords: data.filter((item) => !countsTowardTotals(item)).length,
             positive: data
               .filter((item) => countsTowardTotals(item) && item.type === 'positive')
-              .reduce((sum, item) => sum + Math.abs(Number(item.points) || 0), 0),
+              .reduce((sum, item) => sum + Math.max(Number(item.effectivePoints) || 0, 0), 0),
             negative: data
               .filter((item) => countsTowardTotals(item) && item.type === 'negative')
-              .reduce((sum, item) => sum + Math.abs(Number(item.points) || 0), 0),
+              .reduce((sum, item) => sum + Math.abs(Math.min(Number(item.effectivePoints) || 0, 0)), 0),
           };
 
     let buffer;

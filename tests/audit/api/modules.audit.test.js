@@ -308,6 +308,89 @@ describe('reports and exports', () => {
     }
   });
 
+  test('combined all-year Excel records accepted appeals, previous decisions and highest deductions first', async () => {
+    const ExcelJS = require('exceljs');
+    const id = db.CREDIT.f1NegAppealed;
+    const original = await db.get('credits', id);
+    await db.put('credits', {
+      ...original,
+      academicYear: '2024-2025',
+      points: -9,
+      status: 'rejected',
+      appealCount: 2,
+      appealHistory: [
+        {
+          by: ID.faculty1,
+          reason: 'Earlier appeal',
+          status: 'rejected',
+          notes: 'Prior decision',
+          createdAt: '2025-01-01T00:00:00.000Z',
+          updatedAt: '2025-01-02T00:00:00.000Z',
+        },
+      ],
+      appeal: {
+        by: ID.faculty1,
+        reason: 'Leave accepted <script>',
+        status: 'accepted',
+        notes: 'Evidence reviewed',
+        reviewedBy: ID.admin,
+        createdAt: '2025-02-01T00:00:00.000Z',
+        updatedAt: '2025-02-02T00:00:00.000Z',
+      },
+    });
+    try {
+      const preview = await api().get('/api/v1/reports?academicYear=all').set(auth(T.admin));
+      expect(preview.status).toBe(200);
+      expect(preview.body.negativeCredits[0]._id).toBe(id);
+      expect(preview.body.negativeCredits[0].originalDeduction).toBe(9);
+      expect(preview.body.negativeCredits[0].effectiveDeduction).toBe(0);
+      expect(preview.body.appealSummary.accepted).toBe(1);
+      expect(preview.body.appealHistory.filter((event) => event.creditId === id).map((event) => event.status)).toEqual(
+        expect.arrayContaining(['accepted', 'rejected']),
+      );
+      expect(preview.body.yearBreakdown.find((year) => year.academicYear === '2024-2025').net).toBe(0);
+      const accepted = await api().get('/api/v1/reports?appealStatus=accepted&academicYear=all').set(auth(T.admin));
+      expect(accepted.body.data.map((credit) => credit._id)).toEqual([id]);
+
+      const excel = await api()
+        .get('/api/v1/reports/download?format=excel&academicYear=all')
+        .set(auth(T.admin))
+        .buffer(true)
+        .parse((response, callback) => {
+          const chunks = [];
+          response.on('data', (chunk) => chunks.push(chunk));
+          response.on('end', () => callback(null, Buffer.concat(chunks)));
+        });
+      expect(excel.status).toBe(200);
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(excel.body);
+      for (const sheet of [
+        'Summary',
+        'Academic Years',
+        'Colleges',
+        'Departments',
+        'Details',
+        'Negative Credits',
+        'Appeal History',
+        'Accepted Appeals',
+        'Verification',
+      ])
+        expect(workbook.getWorksheet(sheet)).toBeTruthy();
+      expect(workbook.getWorksheet('Negative Credits').getCell('A2').value).toBe(id);
+      expect(workbook.getWorksheet('Negative Credits').getCell('H2').value).toBe(9);
+      expect(workbook.getWorksheet('Negative Credits').getCell('I2').value).toBe(0);
+      expect(workbook.getWorksheet('Accepted Appeals').getCell('A2').value).toBe(id);
+      expect(workbook.getWorksheet('Academic Years').getColumn(1).values).toContain('ALL YEARS');
+
+      const html = await api().get('/api/v1/reports/download?format=html&academicYear=all').set(auth(T.admin));
+      expect(html.text).toContain('Evidence reviewed');
+      expect(html.text).toContain('Leave accepted &lt;script&gt;');
+      expect(html.text).not.toContain('Leave accepted <script>');
+    } finally {
+      await db.put('credits', original);
+    }
+  });
+
   test('institution, college, department, faculty, year, status and inclusive dates select the same export data', async () => {
     const settings = (await api().get('/api/v1/settings').set(auth(T.admin))).body.data;
     const collegeA = settings.colleges[0];
